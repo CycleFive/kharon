@@ -33,7 +33,8 @@
 //! - **#418**: `kharon_request_grant` returns a matching live grant
 //!   (`state` `granted`, with its `grant_id`) instead of prompting
 //!   again; a spent, expired, or mismatched grant still opens a new
-//!   request.
+//!   request. A stale revision pin earlier in the store does not hide
+//!   a later grant that pins the current revision.
 
 mod api_support;
 
@@ -1121,6 +1122,94 @@ async fn req_apr_418_collection_scoped_grant_is_reused_for_a_member() {
         last_grant_request_entry(&rig).result.as_deref(),
         Some("existing_grant")
     );
+}
+
+/// The fixture item's current `revisionDate`, if it has one.
+fn item_a_revision(rig: &Rig) -> Option<String> {
+    let mut lock = rig.broker.lock_controller().lock().unwrap();
+    lock.require_unlocked()
+        .expect("fixture session is unlocked")
+        .vault()
+        .get(ITEM_A)
+        .expect("item A")
+        .revision()
+        .map(str::to_owned)
+}
+
+/// Issue a live per-origin fill grant for alpha on ITEM_A and pin
+/// `revision`. Store order is issuance order.
+fn issue_pinned(rig: &Rig, revision: Option<String>) -> String {
+    let mut store = rig.broker.grant_store().lock().unwrap();
+    let id = store
+        .issue(
+            "alpha",
+            ITEM_A,
+            GrantAction::Fill,
+            "https://login.example.com",
+            &per_origin_terms(ITEM_A),
+            Channel::Cli,
+            None,
+            rig.clock.now(),
+        )
+        .unwrap()
+        .id;
+    store.pin_revision(&id, revision);
+    id
+}
+
+/// #418 review: a live grant pinned to a previous revision is ordered
+/// ahead of a live grant pinned to the current revision (the usual
+/// REQ-REV-004 path after an item edit, before the stale pin is
+/// dropped). `request_grant` must return the second grant — the one
+/// `resolve_fill` would admit — as `granted`, with an `existing_grant`
+/// audit and no new pending request. The lookup must not spend a use.
+#[tokio::test]
+async fn req_apr_418_stale_revision_ahead_of_current_returns_the_current_grant() {
+    let notifier = Arc::new(RecordingNotifier::default());
+    let rig = Rig::with_notifier("https://login.example.com/signin", notifier.clone());
+    let current = item_a_revision(&rig);
+    let stale_pin = "1999-01-01T00:00:00.000000Z".to_owned();
+    assert_ne!(
+        current.as_deref(),
+        Some(stale_pin.as_str()),
+        "the stale pin must not be the item's current revision"
+    );
+
+    let stale_id = issue_pinned(&rig, Some(stale_pin));
+    let current_id = issue_pinned(&rig, current.clone());
+    {
+        let store = rig.broker.grant_store().lock().unwrap();
+        let live = store.grants_for("alpha", rig.clock.now());
+        assert_eq!(live.len(), 2, "both grants are live");
+        assert_eq!(live[0].id, stale_id, "the stale pin is first");
+        assert_eq!(live[1].id, current_id);
+        assert!(!live[0].revision_matches(current.as_deref()));
+        assert!(live[1].revision_matches(current.as_deref()));
+        assert_eq!(live[0].uses, 0);
+        assert_eq!(live[1].uses, 0);
+    }
+
+    let again = rig
+        .request_grant(ITEM_A, "https://login.example.com", "fill")
+        .await;
+    assert_eq!(again.state, "granted", "{again:?}");
+    assert_eq!(again.grant_id.as_deref(), Some(current_id.as_str()));
+    assert!(again.grant_request_id.is_none(), "{again:?}");
+    assert_eq!(rig.pending_count(), 0);
+    assert!(
+        notifier.calls.lock().unwrap().is_empty(),
+        "reusing a live grant must not notify"
+    );
+    let entry = last_grant_request_entry(&rig);
+    assert_eq!(entry.result.as_deref(), Some("existing_grant"));
+    assert_eq!(entry.grant_id.as_deref(), Some(current_id.as_str()));
+    assert_eq!(entry.origin.as_deref(), Some("https://login.example.com"));
+    assert!(entry.request_id.is_none(), "{entry:?}");
+    {
+        let store = rig.broker.grant_store().lock().unwrap();
+        assert_eq!(store.grant(&stale_id).unwrap().uses, 0);
+        assert_eq!(store.grant(&current_id).unwrap().uses, 0);
+    }
 }
 
 // ------------------------------------------------- #240: presented grant

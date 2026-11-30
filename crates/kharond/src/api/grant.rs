@@ -302,6 +302,24 @@ impl Grant {
         }
     }
 
+    /// What a fill admits and what `request_grant` reuses: every
+    /// REQ-APR-002 dimension ([`Self::matches`]) and the REQ-REV-004
+    /// revision pin ([`Self::revision_matches`]). Does not consume a use.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admits(
+        &self,
+        agent_id: &str,
+        item_id: &str,
+        item_collections: &[String],
+        origin: &str,
+        action: GrantAction,
+        now: Duration,
+        item_revision: Option<&str>,
+    ) -> bool {
+        self.matches(agent_id, item_id, item_collections, origin, action, now)
+            && self.revision_matches(item_revision)
+    }
+
     /// The status view (SPEC §4 `Grant`).
     pub fn view(&self, now: Duration) -> GrantView {
         let (item_id, collection_id) = match &self.scope {
@@ -543,8 +561,15 @@ impl GrantStore {
         self.allow_standing = allow;
     }
 
-    /// The live grant matching every dimension of a fill
-    /// (REQ-APR-002), if one exists.
+    /// The first live grant matching every REQ-APR-002 dimension, if
+    /// one exists. Ignores the revision pin. A caller that admits a
+    /// fill or reuses a grant wants [`Self::admitting_grant`], which
+    /// applies the pin in the same search: stopping here and filtering
+    /// the one hit drops a later grant that pins the current revision
+    /// when an older pin sits ahead of it (#418). This method is the
+    /// "matches, but maybe the wrong revision" probe the fill path
+    /// uses after [`Self::admitting_grant`] has already failed
+    /// (REQ-REV-004 re-approval versus no grant at all).
     pub fn matching_grant(
         &self,
         agent_id: &str,
@@ -557,6 +582,35 @@ impl GrantStore {
         self.grants
             .iter()
             .find(|g| g.matches(agent_id, item_id, item_collections, origin, action, now))
+    }
+
+    /// The first grant [`Grant::admits`] would let through, in store
+    /// order. A stale revision pin earlier in the store does not hide
+    /// a later grant that pins the current revision. Does not consume
+    /// a use. `resolve_fill` and `request_grant` both use this, so a
+    /// reuse is exactly the grant a fill would admit (#418).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admitting_grant(
+        &self,
+        agent_id: &str,
+        item_id: &str,
+        item_collections: &[String],
+        origin: &str,
+        action: GrantAction,
+        now: Duration,
+        item_revision: Option<&str>,
+    ) -> Option<&Grant> {
+        self.grants.iter().find(|g| {
+            g.admits(
+                agent_id,
+                item_id,
+                item_collections,
+                origin,
+                action,
+                now,
+                item_revision,
+            )
+        })
     }
 
     /// A grant by id.
@@ -1246,6 +1300,73 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn admitting_grant_skips_a_stale_revision_ahead_of_a_current_one() {
+        let mut s = store();
+        let terms = GrantTerms {
+            scope: GrantScope::Item("item-1".into()),
+            kind: GrantKind::PerOrigin,
+            ttl: None,
+            max_uses: None,
+        };
+        let stale = s
+            .issue(
+                "alpha",
+                "item-1",
+                GrantAction::Fill,
+                "https://login.example.com",
+                &terms,
+                Channel::Cli,
+                None,
+                NOW,
+            )
+            .unwrap();
+        s.pin_revision(&stale.id, Some("2026-11-01T00:00:00Z".into()));
+        let current = s
+            .issue(
+                "alpha",
+                "item-1",
+                GrantAction::Fill,
+                "https://login.example.com",
+                &terms,
+                Channel::Cli,
+                None,
+                NOW,
+            )
+            .unwrap();
+        s.pin_revision(&current.id, Some("2026-11-05T00:00:00Z".into()));
+        let current_rev = Some("2026-11-05T00:00:00Z");
+        assert_eq!(
+            s.admitting_grant(
+                "alpha",
+                "item-1",
+                &[],
+                "https://login.example.com",
+                GrantAction::Fill,
+                NOW,
+                current_rev,
+            )
+            .map(|g| g.id.as_str()),
+            Some(current.id.as_str())
+        );
+        // The dimension-only probe still stops on the stale pin. A
+        // caller that filters that one hit would miss `current`.
+        assert_eq!(
+            s.matching_grant(
+                "alpha",
+                "item-1",
+                &[],
+                "https://login.example.com",
+                GrantAction::Fill,
+                NOW,
+            )
+            .map(|g| g.id.as_str()),
+            Some(stale.id.as_str())
+        );
+        assert_eq!(s.grant(&stale.id).unwrap().uses, 0);
+        assert_eq!(s.grant(&current.id).unwrap().uses, 0);
     }
 
     #[test]

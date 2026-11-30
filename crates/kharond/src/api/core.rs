@@ -1898,10 +1898,12 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
     /// [`GrantRequestBody`] states with no request created, mirroring
     /// how fills report refusals in-band. After the live origin is
     /// observed, a matching live grant for the same agent, item,
-    /// origin and action, with uses left, is returned as `granted`
-    /// with its `grant_id`: no request is created and no notification
-    /// is sent, audited as `grant_request` with result
-    /// `existing_grant` (#418). A created request is audited before
+    /// origin and action, with uses left and a revision pin the item
+    /// admits (REQ-REV-004), is returned as `granted` with its
+    /// `grant_id`: no request is created and no notification is sent,
+    /// audited as `grant_request` with result `existing_grant` (#418).
+    /// The search is the one a fill admits with, so an older pin does
+    /// not hide a later grant. A created request is audited before
     /// the reply (REQ-AUD-003). Bounded by the fill deadline from
     /// `received`, like fills and context calls.
     pub async fn request_grant(
@@ -1990,7 +1992,11 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
             )));
         };
         // #418: a live grant that already covers this (agent, item,
-        // observed origin, action) with uses left is returned as-is.
+        // observed origin, action) with uses left, and whose revision
+        // pin admits the item, is returned as-is. The search applies
+        // both predicates together, the same way `resolve_fill` does:
+        // a stale pin earlier in the store must not hide a later grant
+        // that pins the current revision, and the lookup spends no use.
         // Claim mismatches still go through create_request so
         // REQ-APR-007's origin_mismatch refusal is unchanged.
         let claim_ok = super::grant::serialized_origin(&args.expected_origin)
@@ -2024,15 +2030,15 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                 self.grants
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .matching_grant(
+                    .admitting_grant(
                         agent.as_str(),
                         &args.item_id,
                         &collections,
                         &observed,
                         args.action,
                         now,
+                        revision.as_deref(),
                     )
-                    .filter(|g| g.revision_matches(revision.as_deref()))
                     .cloned()
             };
             if let Some(grant) = existing {
@@ -3205,22 +3211,30 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
             FillOperation::FillTotp => GrantAction::Totp,
         };
         let admits = |g: &Grant| {
-            g.matches(
+            g.admits(
                 agent.as_str(),
                 &req.item_id,
                 &collections,
                 &req.expected_origin,
                 action,
                 now,
-            ) && g.revision_matches(revision.as_deref())
+                revision.as_deref(),
+            )
         };
         let store = self.grants.lock().unwrap_or_else(|p| p.into_inner());
         let chosen = match &req.grant_id {
             Some(gid) => store.grant(gid).filter(|g| admits(g)).cloned(),
             None => store
-                .grants_for(agent.as_str(), now)
-                .into_iter()
-                .find(|g| admits(g)),
+                .admitting_grant(
+                    agent.as_str(),
+                    &req.item_id,
+                    &collections,
+                    &req.expected_origin,
+                    action,
+                    now,
+                    revision.as_deref(),
+                )
+                .cloned(),
         };
         match chosen {
             Some(g) if g.kind == crate::config::GrantKind::Once => FillBacking::OnceGrant,
@@ -3306,14 +3320,15 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                 Some(gid) => {
                     let rev = item.revision();
                     let ok = store.grant(gid).is_some_and(|g| {
-                        g.matches(
+                        g.admits(
                             agent.as_str(),
                             &req.item_id,
                             item.collection_ids(),
                             &req.expected_origin,
                             action,
                             now,
-                        ) && g.revision_matches(rev)
+                            rev,
+                        )
                     }) && store.consume(gid, now);
                     if !ok {
                         return refuse(FillStatus::GrantDenied);
@@ -3324,19 +3339,16 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                 None => {
                     let rev = item.revision();
                     let found = store
-                        .grants_for(agent.as_str(), now)
-                        .into_iter()
-                        .find(|g| {
-                            g.matches(
-                                agent.as_str(),
-                                &req.item_id,
-                                item.collection_ids(),
-                                &req.expected_origin,
-                                action,
-                                now,
-                            ) && g.revision_matches(rev)
-                        })
-                        .map(|g| g.id);
+                        .admitting_grant(
+                            agent.as_str(),
+                            &req.item_id,
+                            item.collection_ids(),
+                            &req.expected_origin,
+                            action,
+                            now,
+                            rev,
+                        )
+                        .map(|g| g.id.clone());
                     match found {
                         Some(gid) => {
                             let consumed = store.consume(&gid, now);
@@ -3347,7 +3359,9 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                         None => {
                             // A live grant that fails only on revision
                             // is denied (re-approval), not a fresh
-                            // request (REQ-REV-004).
+                            // request (REQ-REV-004). `admitting_grant`
+                            // already found nothing, so the first
+                            // dimension match, if any, fails the pin.
                             let revision_miss = store
                                 .matching_grant(
                                     agent.as_str(),

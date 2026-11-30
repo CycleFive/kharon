@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-ed25519-dalek = "2.1"
+ed25519-dalek = "3"
 # The SIGINT watcher during the tty password prompt: tokio's
 # signal handling restores the terminal from a normal thread
 # (async-signal-safe by construction), so no signal-hook FFI is

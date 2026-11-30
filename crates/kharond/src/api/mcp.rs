@@ -355,7 +355,10 @@ impl Tool {
                 "Ask the owner for a grant to fill one item (action fill, or totp) in the \
                  tab cdp_target_id in your own browser context. The broker reads the tab's \
                  live origin itself: if it differs from expected_origin the request is \
-                 origin_mismatch and no prompt is shown. Otherwise the request is pending \
+                 origin_mismatch and no prompt is shown. If a live grant already covers \
+                 the same item, origin and action and still has uses left, the call \
+                 returns that grant (state granted, with its grant_id), creates no \
+                 request and sends no notification. Otherwise the request is pending \
                  until the owner approves or it times out after 120 s (denied). Calling \
                  again while one is pending returns the same request. A fill without a \
                  matching grant creates the same request implicitly. Requires unlock. \
@@ -411,7 +414,9 @@ impl Tool {
             "readOnlyHint": reads,
             "destructiveHint": false,
             // `kharon_request_grant` is idempotent too: the broker
-            // dedupes a pending request per (agent, item, action).
+            // dedupes a pending request per (agent, item, action),
+            // and returns a matching live grant instead of prompting
+            // again (#418).
             "idempotentHint": reads || matches!(self, Self::Context | Self::RequestGrant),
             "openWorldHint": !reads,
         })

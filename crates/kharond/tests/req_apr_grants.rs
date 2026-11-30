@@ -25,25 +25,34 @@
 //!   again after unlock. (The AC's home issue is #23; the test
 //!   lands here per the PR #109 review.)
 //!
-//! The transports carry the same bodies: the last test runs
+//! The transports carry the same bodies: one test runs
 //! `kharon_request_grant` over HTTP and MCP against one broker and
 //! gets the identical `{grant_request_id, state}` — including the
 //! same id, because a pending request is deduped.
+//!
+//! - **#418**: `kharon_request_grant` returns a matching live grant
+//!   (`state` `granted`, with its `grant_id`) instead of prompting
+//!   again; a spent, expired, or mismatched grant still opens a new
+//!   request.
 
 mod api_support;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api_support::{
-    CHEAP_FLOOR, FakeAnswer, FakeFill, Harness, ITEM_A, RecordingAudit, TestSession, cheap_argon,
-    mcp_call, post_json, serve_http,
+    CHEAP_FLOOR, FakeAnswer, FakeFill, Harness, ITEM_A, ITEM_B, RecordingAudit, TestSession,
+    cheap_argon, fixture_collection_id, mcp_call, post_json, serve_http,
 };
-use kharond::api::grant::{Channel, GrantAction, GrantError, GrantTerms, RequestState};
+use kharond::api::grant::{
+    ApprovalPrompt, Channel, GrantAction, GrantError, GrantScope, GrantTerms, RequestState,
+};
+use kharond::api::notify::ApprovalNotifier;
 use kharond::api::token::{TokenStore, generate_with};
 use kharond::api::{Broker, GrantRequestArgs, Outcome, VaultView, parse_fill, parse_grant};
 use kharond::audit::Entry;
+use kharond::config::GrantKind;
 use kharond::lock::{Clock, LockController, LockPolicy, LockReason, ManualClock, StaticHardening};
 use kharond::origin::OriginConfig;
 use kharond::sync::{SecretField, SyncError, Vault};
@@ -95,9 +104,23 @@ impl Rig {
         Self::with_origin_cfg(live_url, OriginConfig::default())
     }
 
+    /// [`Self::new`] with an approval notifier, so tests can assert
+    /// that a reuse does not prompt (#418).
+    fn with_notifier(live_url: &'static str, notifier: Arc<dyn ApprovalNotifier>) -> Self {
+        Self::build(live_url, OriginConfig::default(), Some(notifier))
+    }
+
     /// [`Self::new`] with a non-default origin config (#180's
     /// `allow_http` cases).
     fn with_origin_cfg(live_url: &'static str, origin_cfg: OriginConfig) -> Self {
+        Self::build(live_url, origin_cfg, None)
+    }
+
+    fn build(
+        live_url: &'static str,
+        origin_cfg: OriginConfig,
+        notifier: Option<Arc<dyn ApprovalNotifier>>,
+    ) -> Self {
         let (alpha, ha) = generate_with(&cheap_argon(), "alpha");
         let (_beta, hb) = generate_with(&cheap_argon(), "beta");
         let tokens = TokenStore::with_floor(
@@ -122,9 +145,12 @@ impl Rig {
         let audit = RecordingAudit::default();
         let fake = FakeFill::new(FakeAnswer::Filled).with_live_url(live_url);
         let grant_clock: Arc<dyn Clock> = clock.clone();
-        let broker = Broker::new(tokens, lock, Box::new(audit.clone()), origin_cfg)
+        let mut broker = Broker::new(tokens, lock, Box::new(audit.clone()), origin_cfg)
             .with_grant_clock(grant_clock)
             .with_fill_backend(Box::new(fake.clone()));
+        if let Some(notifier) = notifier {
+            broker = broker.with_approval_notifier(notifier);
+        }
         Self {
             broker: Arc::new(broker),
             clock,
@@ -183,6 +209,42 @@ impl Rig {
 
     fn audit_entries(&self) -> Vec<Entry> {
         self.audit.entries.lock().unwrap().clone()
+    }
+
+    async fn request_grant(
+        &self,
+        item_id: &str,
+        origin: &str,
+        action: &str,
+    ) -> kharond::api::grant::GrantRequestBody {
+        let args = parse_grant(
+            json!({
+                "item_id": item_id,
+                "target": {"cdp_target_id": "tab-1", "expected_origin": origin},
+                "action": action,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        match self
+            .broker
+            .request_grant(&self.agent(), args, Instant::now())
+            .await
+            .unwrap()
+        {
+            Outcome::GrantRequest(body) => body,
+            other => panic!("expected a grant request outcome, got {other:?}"),
+        }
+    }
+
+    fn pending_count(&self) -> usize {
+        self.broker
+            .grant_store()
+            .lock()
+            .unwrap()
+            .pending_requests()
+            .len()
     }
 }
 
@@ -804,6 +866,261 @@ async fn req_apr_request_grant_transports_agree() {
     let tools = list.json()["result"]["tools"].as_array().unwrap().clone();
     assert_eq!(tools.len(), 8);
     assert!(tools.iter().any(|t| t["name"] == "kharon_request_grant"));
+}
+
+// ------------------------------------------------- #418: reuse a live grant
+
+#[derive(Default)]
+struct RecordingNotifier {
+    calls: Mutex<Vec<ApprovalPrompt>>,
+}
+
+impl ApprovalNotifier for RecordingNotifier {
+    fn notify_grant_request(&self, prompt: &ApprovalPrompt, _approve: &str, _deny: &str) {
+        self.calls.lock().unwrap().push(prompt.clone());
+    }
+}
+
+/// A 1-hour per-origin grant for `item` at `origin` (SPEC §5 default).
+fn per_origin_terms(item: &str) -> GrantTerms {
+    GrantTerms {
+        scope: GrantScope::Item(item.to_owned()),
+        kind: GrantKind::PerOrigin,
+        ttl: None,
+        max_uses: None,
+    }
+}
+
+fn approve(rig: &Rig, request_id: &str, terms: GrantTerms) -> String {
+    rig.broker
+        .approve_grant_request(request_id, &terms, Channel::Cli)
+        .unwrap()
+        .id
+}
+
+fn last_grant_request_entry(rig: &Rig) -> Entry {
+    rig.audit_entries()
+        .into_iter()
+        .rev()
+        .find(|e| e.event == kharond::audit::Event::GrantRequest)
+        .expect("a grant_request entry")
+}
+
+/// #418: approve a 1 h grant, then `request_grant` again for the same
+/// (agent, item, origin, action): no new request, no notification,
+/// the reply carries the existing grant id, and the audit is
+/// `existing_grant`.
+#[tokio::test]
+async fn req_apr_418_live_grant_is_returned_without_a_new_request() {
+    let notifier = Arc::new(RecordingNotifier::default());
+    let rig = Rig::with_notifier("https://login.example.com/signin", notifier.clone());
+    let first = rig
+        .request_grant(ITEM_A, "https://login.example.com", "fill")
+        .await;
+    assert_eq!(first.state, "pending");
+    assert_eq!(notifier.calls.lock().unwrap().len(), 1);
+    let grant_id = approve(
+        &rig,
+        first.grant_request_id.as_deref().unwrap(),
+        per_origin_terms(ITEM_A),
+    );
+
+    let again = rig
+        .request_grant(ITEM_A, "https://login.example.com", "fill")
+        .await;
+    assert_eq!(again.state, "granted", "{again:?}");
+    assert_eq!(again.grant_id.as_deref(), Some(grant_id.as_str()));
+    assert!(again.grant_request_id.is_none(), "{again:?}");
+    assert_eq!(rig.pending_count(), 0);
+    assert_eq!(
+        notifier.calls.lock().unwrap().len(),
+        1,
+        "reusing a live grant must not notify"
+    );
+    let entry = last_grant_request_entry(&rig);
+    assert_eq!(entry.result.as_deref(), Some("existing_grant"));
+    assert_eq!(entry.grant_id.as_deref(), Some(grant_id.as_str()));
+    assert_eq!(entry.origin.as_deref(), Some("https://login.example.com"));
+    assert_eq!(entry.item_id.as_deref(), Some(ITEM_A));
+    assert!(entry.request_id.is_none(), "{entry:?}");
+}
+
+/// #418: a once-grant already spent still yields a new request.
+#[tokio::test]
+async fn req_apr_418_spent_once_grant_opens_a_new_request() {
+    let notifier = Arc::new(RecordingNotifier::default());
+    let rig = Rig::with_notifier("https://login.example.com/signin", notifier.clone());
+    let first = rig
+        .request_grant(ITEM_A, "https://login.example.com", "fill")
+        .await;
+    approve(
+        &rig,
+        first.grant_request_id.as_deref().unwrap(),
+        GrantTerms::once_item(ITEM_A),
+    );
+    let filled = rig.fill_password().await;
+    assert_eq!(filled["status"], "filled", "{filled}");
+    assert_eq!(notifier.calls.lock().unwrap().len(), 1);
+
+    let again = rig
+        .request_grant(ITEM_A, "https://login.example.com", "fill")
+        .await;
+    assert_eq!(again.state, "pending", "{again:?}");
+    assert!(
+        again
+            .grant_request_id
+            .as_deref()
+            .is_some_and(|id| id != first.grant_request_id.as_deref().unwrap()),
+        "{again:?}"
+    );
+    assert!(again.grant_id.is_none());
+    assert_eq!(rig.pending_count(), 1);
+    assert_eq!(notifier.calls.lock().unwrap().len(), 2);
+    assert_eq!(
+        last_grant_request_entry(&rig).result.as_deref(),
+        Some("pending")
+    );
+}
+
+/// #418: an expired grant still yields a new request.
+#[tokio::test]
+async fn req_apr_418_expired_grant_opens_a_new_request() {
+    let notifier = Arc::new(RecordingNotifier::default());
+    let rig = Rig::with_notifier("https://login.example.com/signin", notifier.clone());
+    let first = rig
+        .request_grant(ITEM_A, "https://login.example.com", "fill")
+        .await;
+    approve(
+        &rig,
+        first.grant_request_id.as_deref().unwrap(),
+        GrantTerms {
+            ttl: Some(Duration::from_secs(60)),
+            ..per_origin_terms(ITEM_A)
+        },
+    );
+    // Past the grant TTL, but inside the lock idle window, so the
+    // second request is refused for expiry rather than lock.
+    rig.clock.advance(Duration::from_secs(61));
+    let again = rig
+        .request_grant(ITEM_A, "https://login.example.com", "fill")
+        .await;
+    assert_eq!(again.state, "pending", "{again:?}");
+    assert!(again.grant_request_id.is_some());
+    assert!(again.grant_id.is_none());
+    assert_eq!(rig.pending_count(), 1);
+    assert_eq!(notifier.calls.lock().unwrap().len(), 2);
+}
+
+/// #418: a grant for a different item does not cover this request.
+#[tokio::test]
+async fn req_apr_418_mismatched_item_opens_a_new_request() {
+    let notifier = Arc::new(RecordingNotifier::default());
+    let rig = Rig::with_notifier("https://login.example.com/signin", notifier.clone());
+    let first = rig
+        .request_grant(ITEM_A, "https://login.example.com", "fill")
+        .await;
+    approve(
+        &rig,
+        first.grant_request_id.as_deref().unwrap(),
+        per_origin_terms(ITEM_A),
+    );
+    let again = rig
+        .request_grant(ITEM_B, "https://login.example.com", "fill")
+        .await;
+    assert_eq!(again.state, "pending", "{again:?}");
+    assert_eq!(rig.pending_count(), 1);
+    assert_eq!(notifier.calls.lock().unwrap().len(), 2);
+}
+
+/// #418: a fill grant does not cover a totp request for the same item.
+#[tokio::test]
+async fn req_apr_418_mismatched_action_opens_a_new_request() {
+    let notifier = Arc::new(RecordingNotifier::default());
+    let rig = Rig::with_notifier("https://login.example.com/signin", notifier.clone());
+    let first = rig
+        .request_grant(ITEM_A, "https://login.example.com", "fill")
+        .await;
+    approve(
+        &rig,
+        first.grant_request_id.as_deref().unwrap(),
+        per_origin_terms(ITEM_A),
+    );
+    let again = rig
+        .request_grant(ITEM_A, "https://login.example.com", "totp")
+        .await;
+    assert_eq!(again.state, "pending", "{again:?}");
+    assert_eq!(rig.pending_count(), 1);
+    assert_eq!(notifier.calls.lock().unwrap().len(), 2);
+}
+
+/// #418: a grant at a different origin does not cover this request.
+/// The claim agrees with the observed origin so this is a new pending
+/// request, not an `origin_mismatch` refusal.
+#[tokio::test]
+async fn req_apr_418_mismatched_origin_opens_a_new_request() {
+    let notifier = Arc::new(RecordingNotifier::default());
+    let rig = Rig::with_notifier("https://app.example.com/login", notifier.clone());
+    {
+        let mut store = rig.broker.grant_store().lock().unwrap();
+        store
+            .issue(
+                "alpha",
+                ITEM_A,
+                GrantAction::Fill,
+                "https://login.example.com",
+                &per_origin_terms(ITEM_A),
+                Channel::Cli,
+                None,
+                rig.clock.now(),
+            )
+            .unwrap();
+    }
+    let again = rig
+        .request_grant(ITEM_A, "https://app.example.com", "fill")
+        .await;
+    assert_eq!(again.state, "pending", "{again:?}");
+    assert_eq!(rig.pending_count(), 1);
+    assert_eq!(notifier.calls.lock().unwrap().len(), 1);
+}
+
+/// A collection-scoped live grant covers a member item the same way
+/// `resolve_fill` would, so `request_grant` reuses it.
+#[tokio::test]
+async fn req_apr_418_collection_scoped_grant_is_reused_for_a_member() {
+    let notifier = Arc::new(RecordingNotifier::default());
+    let rig = Rig::with_notifier("https://login.example.com/signin", notifier.clone());
+    let grant_id = {
+        let mut store = rig.broker.grant_store().lock().unwrap();
+        store
+            .issue(
+                "alpha",
+                ITEM_A,
+                GrantAction::Fill,
+                "https://login.example.com",
+                &GrantTerms {
+                    scope: GrantScope::Collection(fixture_collection_id()),
+                    kind: GrantKind::PerOrigin,
+                    ttl: None,
+                    max_uses: None,
+                },
+                Channel::Cli,
+                None,
+                rig.clock.now(),
+            )
+            .unwrap()
+            .id
+    };
+    let again = rig
+        .request_grant(ITEM_A, "https://login.example.com", "fill")
+        .await;
+    assert_eq!(again.state, "granted", "{again:?}");
+    assert_eq!(again.grant_id.as_deref(), Some(grant_id.as_str()));
+    assert_eq!(rig.pending_count(), 0);
+    assert!(notifier.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        last_grant_request_entry(&rig).result.as_deref(),
+        Some("existing_grant")
+    );
 }
 
 // ------------------------------------------------- #240: presented grant

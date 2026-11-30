@@ -15,7 +15,7 @@
 //! | `POST /v1/fill_totp` | bearer | `FillTotpRequest` → `FillResult` |
 //! | `POST /v1/open` | bearer | `{item_id}` → `{target_id, origin}` (REQ-API-012) |
 //! | `POST /v1/context` | bearer | empty or `{}` → `ContextResult` (the agent's `browserContextId`, #65) |
-//! | `POST /v1/grants` | bearer | `GrantRequest` → `GrantRequestBody` (`{grant_request_id, state}`, #20) |
+//! | `POST /v1/grants` | bearer | `GrantRequest` → `GrantRequestBody` (`{grant_request_id, state, grant_id?}`, #20 / #418) |
 //! | `GET /v1/openapi.json` | none | the OpenAPI document |
 //! | `POST /mcp` | bearer | MCP over Streamable HTTP ([`super::mcp`]) |
 //!

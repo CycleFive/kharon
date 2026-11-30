@@ -1896,9 +1896,14 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
     /// `locked`); an unknown item is `not_found` and a target the
     /// broker cannot observe is `target_not_owned` — both as
     /// [`GrantRequestBody`] states with no request created, mirroring
-    /// how fills report refusals in-band. A created request is
-    /// audited before the reply (REQ-AUD-003). Bounded by the fill
-    /// deadline from `received`, like fills and context calls.
+    /// how fills report refusals in-band. After the live origin is
+    /// observed, a matching live grant for the same agent, item,
+    /// origin and action, with uses left, is returned as `granted`
+    /// with its `grant_id`: no request is created and no notification
+    /// is sent, audited as `grant_request` with result
+    /// `existing_grant` (#418). A created request is audited before
+    /// the reply (REQ-AUD-003). Bounded by the fill deadline from
+    /// `received`, like fills and context calls.
     pub async fn request_grant(
         &self,
         agent: &AgentId,
@@ -1984,6 +1989,61 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                 "target_not_owned",
             )));
         };
+        // #418: a live grant that already covers this (agent, item,
+        // observed origin, action) with uses left is returned as-is.
+        // Claim mismatches still go through create_request so
+        // REQ-APR-007's origin_mismatch refusal is unchanged.
+        let claim_ok = super::grant::serialized_origin(&args.expected_origin)
+            == super::grant::serialized_origin(&observed);
+        if claim_ok {
+            let now = self.grant_now();
+            let existing = {
+                let (collections, revision) = {
+                    let mut lock = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+                    match lock.require_unlocked() {
+                        Ok(session) => match session.vault().get(&args.item_id) {
+                            Ok(item) => (
+                                item.collection_ids().to_vec(),
+                                item.revision().map(str::to_owned),
+                            ),
+                            Err(_) => {
+                                drop(lock);
+                                self.append(base("not_found"))?;
+                                return Ok(Outcome::GrantRequest(GrantRequestBody::refused(
+                                    "not_found",
+                                )));
+                            }
+                        },
+                        Err(_) => {
+                            drop(lock);
+                            self.append(base("locked"))?;
+                            return Err(ApiError::LOCKED);
+                        }
+                    }
+                };
+                self.grants
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .matching_grant(
+                        agent.as_str(),
+                        &args.item_id,
+                        &collections,
+                        &observed,
+                        args.action,
+                        now,
+                    )
+                    .filter(|g| g.revision_matches(revision.as_deref()))
+                    .cloned()
+            };
+            if let Some(grant) = existing {
+                self.append(
+                    base("existing_grant")
+                        .origin(observed)
+                        .grant_id(grant.id.clone()),
+                )?;
+                return Ok(Outcome::GrantRequest(GrantRequestBody::existing(&grant)));
+            }
+        }
         let (greq, created) = self
             .grants
             .lock()

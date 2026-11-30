@@ -98,6 +98,10 @@ const REVIEWED_STRINGS: &[(&str, &str)] = &[
     ),
     ("GrantRequestBody.state", "fixed request-state literal"),
     ("GrantRequestBody.detail", "fixed detail-code literal"),
+    (
+        "GrantRequestBody.grant_id",
+        "broker-assigned grant id returned on reuse (#418)",
+    ),
     ("ContextResult.status", "fixed literal"),
     (
         "ContextResult.browser_context_id",

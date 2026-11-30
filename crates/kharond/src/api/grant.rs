@@ -699,6 +699,10 @@ impl GrantStore {
     /// which is never deduped into a pending one and never prompts.
     /// The `bool` is `true` when this call created the request (the
     /// broker audits creation exactly once).
+    ///
+    /// Live grants are not consulted here. The explicit
+    /// `kharon_request_grant` / `POST /v1/grants` path returns a
+    /// matching live grant before calling this (#418).
     pub fn create_request(
         &mut self,
         agent_id: &str,
@@ -1007,13 +1011,15 @@ pub fn parse_grant(json: &[u8]) -> Result<GrantRequestArgs, ApiError> {
 
 /// SPEC §4: the `kharon_request_grant` / `POST /v1/grants` body,
 /// `{grant_request_id, state}`. `grant_request_id` is null when no
-/// request was created (`not_found`, `target_not_owned`).
+/// request was created (`not_found`, `target_not_owned`, or when a
+/// matching live grant is returned as `granted`, #418).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct GrantRequestBody {
     /// The created (or already pending) request, if any.
     pub grant_request_id: Option<String>,
-    /// `pending`, `origin_mismatch`, `not_found` or
-    /// `target_not_owned`.
+    /// `pending`, `origin_mismatch`, `not_found`,
+    /// `target_not_owned`, `timeout`, or `granted` when a matching
+    /// live grant was returned instead of a new request (#418).
     pub state: &'static str,
     /// A fixed refusal detail code, when the state has one — the
     /// same code the fill path reports for the same refusal
@@ -1021,6 +1027,10 @@ pub struct GrantRequestBody {
     /// scheme pre-refusal, #180 item 3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<&'static str>,
+    /// The matching live grant returned for a reuse (#418). Absent
+    /// on a request or a refusal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
 }
 
 impl GrantRequestBody {
@@ -1030,6 +1040,17 @@ impl GrantRequestBody {
             grant_request_id: Some(req.id.clone()),
             state: req.state.as_str(),
             detail: None,
+            grant_id: None,
+        }
+    }
+
+    /// The body for a matching live grant: no new request (#418).
+    pub fn existing(grant: &Grant) -> Self {
+        Self {
+            grant_request_id: None,
+            state: "granted",
+            detail: None,
+            grant_id: Some(grant.id.clone()),
         }
     }
 
@@ -1039,6 +1060,7 @@ impl GrantRequestBody {
             grant_request_id: None,
             state,
             detail: None,
+            grant_id: None,
         }
     }
 
@@ -1049,6 +1071,7 @@ impl GrantRequestBody {
             grant_request_id: None,
             state,
             detail: Some(detail),
+            grant_id: None,
         }
     }
 }

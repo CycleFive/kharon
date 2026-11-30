@@ -293,7 +293,7 @@
     "/v1/grants": {
       "post": {
         "operationId": "kharon_request_grant",
-        "summary": "Request a grant for one item and action (SPEC §5; REQ-APR-001/002/003/007, issue #20): the broker reads the target tab's live origin itself, and a claim that disagrees is origin_mismatch with no prompt shown. Otherwise the request is pending until the owner approves or it times out after 120 s (denied). Calling again while one is pending returns the same request. A fill without a matching grant creates the same request implicitly. Requires unlock. Audited before the reply (REQ-AUD-003).",
+        "summary": "Request a grant for one item and action (SPEC §5; REQ-APR-001/002/003/007, issue #20 / #418): the broker reads the target tab's live origin itself, and a claim that disagrees is origin_mismatch with no prompt shown. If a live grant already covers the same item, origin and action and still has uses left, the call returns that grant (state granted, with its grant_id), creates no request and sends no notification. Otherwise the request is pending until the owner approves or it times out after 120 s (denied). Calling again while one is pending returns the same request. A fill without a matching grant creates the same request implicitly. Requires unlock. Audited before the reply (REQ-AUD-003).",
         "requestBody": {
           "required": true,
           "content": {
@@ -921,7 +921,7 @@
           "grant_request_id",
           "state"
         ],
-        "description": "SPEC §4 {grant_request_id, state}. grant_request_id is null when no request was created (not_found, target_not_owned, timeout).",
+        "description": "SPEC §4 {grant_request_id, state}. grant_request_id is null when no request was created (not_found, target_not_owned, timeout, or granted when a matching live grant is returned, #418).",
         "properties": {
           "detail": {
             "type": "string",
@@ -929,6 +929,10 @@
             "enum": [
               "insecure_context"
             ]
+          },
+          "grant_id": {
+            "type": "string",
+            "description": "Broker-assigned grant id (g_…) returned when state is granted (#418)."
           },
           "grant_request_id": {
             "type": [
@@ -944,7 +948,8 @@
               "origin_mismatch",
               "not_found",
               "target_not_owned",
-              "timeout"
+              "timeout",
+              "granted"
             ]
           }
         }

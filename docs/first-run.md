@@ -445,10 +445,10 @@ typed, never the values.
    (`kharon_request_grant`), and waits.
    **The agent asks once.** The request stays pending for 120 seconds.
    It must not call `kharon_request_grant` again to see whether it was
-   approved: that never reports approval, and once the owner has
-   approved, the next call opens a new request and a new prompt.
-   Watch `kharon_status` instead: an approved grant shows up in its
-   `grants` list.
+   approved: that never reports approval. Watch `kharon_status` instead:
+   an approved grant shows up in its `grants` list. A `granted` response
+   means fill now with this `grant_id` (it is distinct from
+   RequestState's `approved`; no request exists).
 3. Approve the request: in the owner UI, or from the ntfy
    notification. The owner chooses the kind. **Approve once** is a
    single use that lasts 120 seconds. **Approve for 1 h** is reusable

@@ -23,6 +23,11 @@ use crate::cdp::{MethodEnd, MethodLookup, MethodResult, MethodSource, MethodUse}
 const REGISTRY_FORMAT_VERSION: u32 = 1;
 const MAX_SELECTOR_BYTES: usize = 1024;
 
+/// How long a first drift waits for a second one (#393). A drift within this
+/// window of the entry's first drift marks the entry stale; a later one starts
+/// a new window. A fill that gets past every drift check ends the window.
+pub const DRIFT_REPEAT_WINDOW: time::Duration = time::Duration::hours(24);
+
 /// The registry key for a host: its registrable domain, lowercased and without a trailing dot.
 /// An IP literal, `localhost`, a single-label host or a host the list gives no answer for is its
 /// lowercased self. Same answers as `kharon_teach::site::registrable_domain`.
@@ -67,6 +72,14 @@ pub struct Stale {
     pub at: String,
 }
 
+/// A first drift that has not repeated yet (#393): the step and the time.
+/// The entry stays live while it is the only one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FirstDrift {
+    pub step: u32,
+    pub at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub method: LoginMethod,
@@ -77,6 +90,24 @@ pub struct Entry {
     pub last_checked: Option<Checked>,
     pub last_result: Option<LastResult>,
     pub stale: Option<Stale>,
+    /// Absent in a file written before #393, which loads as no first drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_drift: Option<FirstDrift>,
+}
+
+/// Whether `later` falls within [`DRIFT_REPEAT_WINDOW`] of `first`. A time that
+/// does not parse, or a `later` before `first`, counts as within: the entry goes
+/// stale rather than staying live on a clock it cannot read.
+fn within_repeat_window(first: &str, later: &str) -> bool {
+    use time::OffsetDateTime;
+    use time::format_description::well_known::Rfc3339;
+    match (
+        OffsetDateTime::parse(first, &Rfc3339),
+        OffsetDateTime::parse(later, &Rfc3339),
+    ) {
+        (Ok(a), Ok(b)) => b - a <= DRIFT_REPEAT_WINDOW,
+        _ => true,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -289,6 +320,7 @@ impl TeachRegistry {
             last_checked: None,
             last_result: None,
             stale: None,
+            first_drift: None,
         };
         let mut next = guard.clone();
         next.insert(entry.method.site.domain.clone(), entry.clone());
@@ -376,7 +408,15 @@ impl TeachRegistry {
         before_commit: impl FnOnce(&Entry) -> Result<(), E>,
     ) -> Result<Entry, WithHook<EditRefusal, E>> {
         let mut guard = self.guard();
-        self.edit_with(&mut guard, domain, |e| e.stale = None, before_commit)
+        self.edit_with(
+            &mut guard,
+            domain,
+            |e| {
+                e.stale = None;
+                e.first_drift = None;
+            },
+            before_commit,
+        )
     }
 
     pub fn remove(&self, domain: &str) -> Result<Entry, EditRefusal> {
@@ -445,6 +485,11 @@ impl TeachRegistry {
 
     /// Note the outcome of a fill that used a method. Outcomes that say nothing about the
     /// method (wrong page, stale, a role not requested, anything else) write nothing.
+    ///
+    /// A drift marks the entry stale only when it repeats (#393): the first drift is
+    /// kept as `first_drift` and refuses only that fill; a second drift within
+    /// [`DRIFT_REPEAT_WINDOW`] of it, from any agent, marks the entry stale. A fill
+    /// that got past every drift check (filled, or `not_ready`) clears the first drift.
     pub fn record_fill(&self, used: &MethodUse, now: &str) -> Recorded {
         let none = Recorded {
             newly_stale: false,
@@ -465,17 +510,32 @@ impl TeachRegistry {
         let Some(existing) = guard.get(&used.domain) else {
             return none;
         };
-        let newly_stale = matches!(used.end, MethodEnd::Drift { .. }) && existing.stale.is_none();
+        let repeat = existing
+            .first_drift
+            .as_ref()
+            .is_some_and(|first| within_repeat_window(&first.at, now));
+        let newly_stale =
+            matches!(used.end, MethodEnd::Drift { .. }) && existing.stale.is_none() && repeat;
         let outcome = self.edit(&mut guard, &used.domain, |e| {
             e.last_checked = Some(Checked {
                 at: now.to_owned(),
                 browser: used.browser_product.clone(),
             });
-            if let MethodEnd::Drift { step } = used.end {
-                e.stale = Some(Stale {
-                    step,
-                    at: now.to_owned(),
-                });
+            match used.end {
+                MethodEnd::Drift { step } if e.stale.is_some() || repeat => {
+                    e.stale = Some(Stale {
+                        step,
+                        at: now.to_owned(),
+                    });
+                    e.first_drift = None;
+                }
+                MethodEnd::Drift { step } => {
+                    e.first_drift = Some(FirstDrift {
+                        step,
+                        at: now.to_owned(),
+                    });
+                }
+                _ => e.first_drift = None,
             }
             e.last_result = Some(result);
         });
@@ -489,13 +549,26 @@ impl TeachRegistry {
     }
 
     /// The rung of the method held for the site of `origin`, for the approval prompt.
+    /// A stale method names none (#393): every fill on its site is refused with
+    /// `method_stale`, so its rung says nothing about a fill the owner could approve.
     pub fn rung_for_origin(&self, origin: &str) -> Option<Rung> {
         let key = url_site_key(origin)?;
         let origin = url::Url::parse(origin).ok()?.origin().ascii_serialization();
         self.guard()
             .get(&key)
-            .filter(|e| e.method.site.origin == origin)
+            .filter(|e| e.method.site.origin == origin && e.stale.is_none())
             .map(|e| e.rung)
+    }
+
+    /// The method that would refuse a fill on `origin` with `method_stale`, if any
+    /// (#393): the entry for the origin's site, when it is stale. Same reach as the
+    /// fill engine's lookup, which refuses a stale site on any of its origins.
+    pub fn stale_for_origin(&self, origin: &str) -> Option<(String, Rung)> {
+        let key = url_site_key(origin)?;
+        self.guard()
+            .get(&key)
+            .filter(|e| e.stale.is_some())
+            .map(|e| (key.clone(), e.rung))
     }
 }
 
@@ -805,6 +878,8 @@ mod tests {
         reg.import(m.clone(), ImportFlags::default(), NOW).unwrap();
         reg.set_override("example.com", 1, "#other").unwrap();
         reg.record_fill(&used("example.com", MethodEnd::Drift { step: 2 }), NOW);
+        reg.record_fill(&used("example.com", MethodEnd::Drift { step: 2 }), NOW);
+        assert!(reg.get("example.com").unwrap().stale.is_some());
         assert_eq!(
             reg.import(m.clone(), ImportFlags::default(), LATER)
                 .unwrap_err(),
@@ -816,7 +891,7 @@ mod tests {
         };
         let e = reg.import(m, flags, LATER).unwrap();
         assert!(e.overrides.is_empty());
-        assert!(e.stale.is_none());
+        assert!(e.stale.is_none() && e.first_drift.is_none());
         assert!(e.last_checked.is_none() && e.last_result.is_none());
         assert_eq!(e.imported_at, LATER);
         assert_eq!(reg.get("example.com").unwrap(), e);
@@ -870,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn req_tch_008_drift_marks_stale_once_and_wrong_page_marks_nothing() {
+    fn req_tch_008_a_repeated_drift_marks_stale_once_and_wrong_page_marks_nothing() {
         let (dir, reg) = fresh();
         let m = method("example.com", "https://login.example.com");
         reg.import(m.clone(), ImportFlags::default(), NOW).unwrap();
@@ -887,32 +962,168 @@ mod tests {
         }
         assert_eq!(std::fs::read(file(&dir)).unwrap(), before);
 
-        let r = reg.record_fill(&used("example.com", MethodEnd::Drift { step: 2 }), LATER);
+        // #393: the first drift refuses only its own fill.
+        let r = reg.record_fill(&used("example.com", MethodEnd::Drift { step: 2 }), NOW);
+        assert!(r.wrote && !r.newly_stale);
+        let e = reg.get("example.com").unwrap();
+        assert!(e.stale.is_none());
+        assert_eq!(
+            e.first_drift,
+            Some(FirstDrift {
+                step: 2,
+                at: NOW.into()
+            })
+        );
+        assert_eq!(e.last_result, Some(LastResult::Drift { step: 2 }));
+        assert!(!reg.lookup("https://login.example.com/login").unwrap().stale);
+
+        // A second one inside the window, at any step, marks it stale.
+        let r = reg.record_fill(&used("example.com", MethodEnd::Drift { step: 1 }), LATER);
         assert!(r.newly_stale && r.wrote);
         let e = reg.get("example.com").unwrap();
         assert_eq!(
             e.stale,
             Some(Stale {
-                step: 2,
+                step: 1,
                 at: LATER.into()
             })
         );
-        assert_eq!(e.last_result, Some(LastResult::Drift { step: 2 }));
+        assert!(e.first_drift.is_none());
+        assert_eq!(e.last_result, Some(LastResult::Drift { step: 1 }));
         assert!(reg.lookup("https://login.example.com/login").unwrap().stale);
 
         let r = reg.record_fill(&used("example.com", MethodEnd::Drift { step: 1 }), LATER);
         assert!(!r.newly_stale && r.wrote);
 
         let e = reg.clear_stale("example.com").unwrap();
-        assert!(e.stale.is_none());
+        assert!(e.stale.is_none() && e.first_drift.is_none());
         assert!(!reg.lookup("https://example.com/").unwrap().stale);
 
         reg.record_fill(&used("example.com", MethodEnd::Drift { step: 2 }), LATER);
+        reg.record_fill(&used("example.com", MethodEnd::Drift { step: 2 }), LATER);
+        assert!(reg.get("example.com").unwrap().stale.is_some());
         let flags = ImportFlags {
             replace: true,
             ..ImportFlags::default()
         };
-        assert!(reg.import(m, flags, LATER).unwrap().stale.is_none());
+        let e = reg.import(m, flags, LATER).unwrap();
+        assert!(e.stale.is_none() && e.first_drift.is_none());
+    }
+
+    #[test]
+    fn req_tch_008_the_repeat_window_and_what_ends_it() {
+        const DAY_AFTER: &str = "2026-11-25T10:00:00Z";
+        const PAST_WINDOW: &str = "2026-11-25T10:00:01Z";
+        let fresh_entry = || {
+            let (d, reg) = fresh();
+            reg.import(
+                method("example.com", "https://login.example.com"),
+                ImportFlags::default(),
+                NOW,
+            )
+            .unwrap();
+            (d, reg)
+        };
+        // Exactly the window apart is still a repeat.
+        let (_d, reg) = fresh_entry();
+        reg.record_fill(&drift(1), NOW);
+        assert!(reg.record_fill(&drift(1), DAY_AFTER).newly_stale);
+
+        // Past the window, the later drift is a new first drift.
+        let (_d, reg) = fresh_entry();
+        reg.record_fill(&drift(1), NOW);
+        let r = reg.record_fill(&drift(2), PAST_WINDOW);
+        assert!(r.wrote && !r.newly_stale);
+        let e = reg.get("example.com").unwrap();
+        assert!(e.stale.is_none());
+        assert_eq!(e.first_drift.unwrap().at, PAST_WINDOW);
+
+        // A fill that got past every drift check ends the window: filled
+        // with any result, or not ready.
+        for end in [
+            MethodEnd::Filled(MethodResult::Succeeded),
+            MethodEnd::Filled(MethodResult::Unconfirmed),
+            MethodEnd::Filled(MethodResult::Failed),
+            MethodEnd::NotReady { step: 1 },
+        ] {
+            let (_d, reg) = fresh_entry();
+            reg.record_fill(&drift(1), NOW);
+            assert!(reg.record_fill(&used("example.com", end), NOW).wrote);
+            assert!(reg.get("example.com").unwrap().first_drift.is_none());
+            assert!(!reg.record_fill(&drift(1), LATER).newly_stale, "{end:?}");
+        }
+
+        // Refusals that never reached the page leave it in place.
+        let (_d, reg) = fresh_entry();
+        reg.record_fill(&drift(1), NOW);
+        for end in [MethodEnd::WrongPage, MethodEnd::FieldNotRequested] {
+            reg.record_fill(&used("example.com", end), NOW);
+        }
+        assert!(reg.record_fill(&drift(1), LATER).newly_stale);
+
+        // A time it cannot read, or a clock that went back, is a repeat.
+        for (first, later) in [("garbage", LATER), (LATER, NOW)] {
+            let (_d, reg) = fresh_entry();
+            reg.record_fill(&drift(1), first);
+            assert!(
+                reg.record_fill(&drift(1), later).newly_stale,
+                "{first} {later}"
+            );
+        }
+    }
+
+    #[test]
+    fn req_tch_008_the_first_drift_survives_a_reload_and_an_old_file_loads() {
+        let (dir, reg) = fresh();
+        reg.import(
+            method("example.com", "https://login.example.com"),
+            ImportFlags::default(),
+            NOW,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(file(&dir)).unwrap();
+        assert!(!text.contains("first_drift"), "no field until a drift");
+        reg.record_fill(&drift(3), NOW);
+        let back = TeachRegistry::load(dir.path()).unwrap();
+        assert_eq!(
+            back.get("example.com").unwrap().first_drift.unwrap().step,
+            3
+        );
+        assert!(back.record_fill(&drift(3), LATER).newly_stale);
+    }
+
+    #[test]
+    fn req_tch_011_a_stale_method_names_no_rung_but_is_found_for_refusal() {
+        let (_d, reg) = fresh();
+        reg.import(
+            method("example.com", "https://login.example.com"),
+            ImportFlags::default(),
+            NOW,
+        )
+        .unwrap();
+        assert!(reg.stale_for_origin("https://login.example.com").is_none());
+        reg.record_fill(&drift(1), NOW);
+        assert!(reg.rung_for_origin("https://login.example.com").is_some());
+        assert!(reg.stale_for_origin("https://login.example.com").is_none());
+        reg.record_fill(&drift(1), LATER);
+        assert_eq!(reg.rung_for_origin("https://login.example.com"), None);
+        // Every origin of the site, as the engine's lookup.
+        for origin in [
+            "https://login.example.com",
+            "https://app.example.com",
+            "https://example.com/some/path",
+        ] {
+            assert_eq!(
+                reg.stale_for_origin(origin),
+                Some(("example.com".into(), Rung::Milliseconds)),
+                "{origin}"
+            );
+        }
+        assert!(reg.stale_for_origin("https://example.org").is_none());
+        assert!(reg.stale_for_origin("not a url").is_none());
+        reg.clear_stale("example.com").unwrap();
+        assert!(reg.stale_for_origin("https://login.example.com").is_none());
+        assert!(reg.rung_for_origin("https://login.example.com").is_some());
     }
 
     #[test]
@@ -1352,6 +1563,7 @@ mod tests {
         .unwrap();
         reg.set_override_with("example.com", 1, "#a", |_| Ok::<(), ()>(()))
             .unwrap();
+        assert!(!reg.record_fill(&drift(2), LATER).newly_stale);
         assert!(reg.record_fill(&drift(2), LATER).newly_stale);
         // an edit that fails its hook, then one that succeeds: neither drops the mark
         let _ = reg.set_override_with("example.com", 1, "#b", |_| Err::<(), ()>(()));

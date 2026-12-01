@@ -49,6 +49,9 @@ struct Stub {
     url: &'static str,
     /// `description` of an in-page exception for the method fill call.
     fill_exception: Option<&'static str>,
+    /// `description` of an in-page exception for the value-free pre-check
+    /// call (#393); the fill call never runs after one.
+    check_exception: Option<&'static str>,
 }
 
 impl Stub {
@@ -56,6 +59,7 @@ impl Stub {
         Self {
             url,
             fill_exception: None,
+            check_exception: None,
         }
     }
 }
@@ -103,7 +107,20 @@ async fn cdp_stub(stub: Stub) -> (String, Received) {
                 let decl = msg["params"]["functionDeclaration"]
                     .as_str()
                     .unwrap_or_default();
-                let value = if decl.contains("function fillInPage") {
+                let check = msg["params"]["arguments"][7]["value"] == json!(true);
+                let value = if decl.contains("function fillInPage") && check {
+                    if let Some(description) = stub.check_exception {
+                        let mut r = json!({ "id": msg["id"], "result": {
+                            "exceptionDetails": { "exception": { "description": description } }
+                        } });
+                        if let Some(s) = msg.get("sessionId") {
+                            r["sessionId"] = s.clone();
+                        }
+                        ws.send(Message::Text(r.to_string())).await.unwrap();
+                        continue;
+                    }
+                    json!({ "checked": true })
+                } else if decl.contains("function fillInPage") {
                     if let Some(description) = stub.fill_exception {
                         let mut r = json!({ "id": msg["id"], "result": {
                             "exceptionDetails": { "exception": { "description": description } }
@@ -365,6 +382,24 @@ impl Rig {
                     && m["params"]["functionDeclaration"]
                         .as_str()
                         .is_some_and(|d| d.contains("function fillInPage"))
+                    && m["params"]["arguments"][7]["value"] != json!(true)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The value-free pre-check calls (#393).
+    fn check_frames(&self) -> Vec<Value> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                m["method"] == "Runtime.callFunctionOn"
+                    && m["params"]["functionDeclaration"]
+                        .as_str()
+                        .is_some_and(|d| d.contains("function fillInPage"))
+                    && m["params"]["arguments"][7]["value"] == json!(true)
             })
             .cloned()
             .collect()
@@ -433,22 +468,23 @@ fn assert_secret_free(text: &str) {
 }
 
 #[tokio::test]
-async fn req_tch_008_drift_marks_stale_audits_the_step_and_notifies_once() {
+async fn req_tch_008_a_repeated_drift_marks_stale_audits_the_step_and_notifies_once() {
+    // #393: the pre-check finds the drift before any value is written.
     let mut stub = Stub::at(PAGE);
-    stub.fill_exception = Some("Error: kharon:method_drift:2");
+    stub.check_exception = Some("Error: kharon:method_drift:2");
     let r = rig(stub, Some(Rung::Milliseconds), Grants::PerOrigin).await;
+    let drifted = json!({
+        "status": "field_not_found", "fields_filled": [],
+        "detail": "method_drift", "rung": "milliseconds",
+    });
 
+    // The first drift refuses only its own fill.
     let first = r.login(false).await;
     assert_eq!(first.status, 200, "{}", first.body);
-    assert_eq!(
-        first.json(),
-        json!({
-            "status": "field_not_found", "fields_filled": [],
-            "detail": "method_drift", "rung": "milliseconds",
-        })
-    );
+    assert_eq!(first.json(), drifted);
     let entry = r.registry.get("example.com").unwrap();
-    assert_eq!(entry.stale.as_ref().map(|s| s.step), Some(2));
+    assert!(entry.stale.is_none(), "{entry:?}");
+    assert_eq!(entry.first_drift.as_ref().map(|d| d.step), Some(2));
     assert_eq!(entry.last_result, Some(LastResult::Drift { step: 2 }));
     let fills = r.fill_entries();
     assert_eq!(fills.len(), 1);
@@ -456,22 +492,82 @@ async fn req_tch_008_drift_marks_stale_audits_the_step_and_notifies_once() {
     assert_eq!(fills[0]["detail_code"], "method_drift");
     assert_eq!(fills[0]["step_index"], 2);
     assert_eq!(fills[0]["rung"], "milliseconds");
+    assert!(r.drift_notices().is_empty(), "no notice for a first drift");
+    assert_eq!(r.check_frames().len(), 1);
+    assert!(r.fill_frames().is_empty(), "no value reached the page");
+
+    // A repeat marks it stale and notifies once.
+    let second = r.login(false).await;
+    assert_eq!(second.json(), drifted);
+    let entry = r.registry.get("example.com").unwrap();
+    assert_eq!(entry.stale.as_ref().map(|s| s.step), Some(2));
+    assert!(entry.first_drift.is_none());
     assert_eq!(r.drift_notices(), vec![("example.com".to_owned(), 2)]);
-    assert_eq!(r.fill_frames().len(), 1);
+    assert_eq!(r.check_frames().len(), 2);
 
     // Stale now: refused before the page, and no second notice.
-    let second = r.login(false).await;
+    let third = r.login(false).await;
     assert_eq!(
-        second.json(),
+        third.json(),
         json!({
             "status": "field_not_found", "fields_filled": [],
             "detail": "method_stale", "rung": "milliseconds",
         })
     );
-    assert_eq!(r.fill_frames().len(), 1, "a stale method sends nothing");
+    assert_eq!(r.check_frames().len(), 2, "a stale method sends nothing");
+    assert!(r.fill_frames().is_empty());
     assert_eq!(r.drift_notices().len(), 1);
-    assert_eq!(r.fill_entries()[1]["detail_code"], "method_stale");
+    assert_eq!(r.fill_entries()[2]["detail_code"], "method_stale");
     assert_secret_free(&r.audit_text());
+}
+
+#[tokio::test]
+async fn req_tch_008_a_drift_after_values_were_sent_counts_the_same() {
+    // A drift the pre-check could not see (the page changed between the
+    // two calls) still counts toward the repeat.
+    let mut stub = Stub::at(PAGE);
+    stub.fill_exception = Some("Error: kharon:method_drift:1");
+    let r = rig(stub, Some(Rung::Milliseconds), Grants::PerOrigin).await;
+    r.login(false).await;
+    assert!(r.registry.get("example.com").unwrap().stale.is_none());
+    assert_eq!(r.fill_frames().len(), 1);
+    r.login(false).await;
+    assert!(r.registry.get("example.com").unwrap().stale.is_some());
+    assert_eq!(r.drift_notices(), vec![("example.com".to_owned(), 1)]);
+}
+
+#[tokio::test]
+async fn req_tch_008_a_pre_check_refusal_gives_a_once_grant_back() {
+    for code in [
+        "Error: kharon:method_drift:2",
+        "Error: kharon:method_not_ready:1",
+        "Error: kharon:method_wrong_page",
+    ] {
+        let mut stub = Stub::at(PAGE);
+        stub.check_exception = Some(code);
+        let r = rig(stub, Some(Rung::Milliseconds), Grants::Once).await;
+        let first = r.login(false).await;
+        assert_eq!(
+            first.json()["status"],
+            "field_not_found",
+            "{code}: {}",
+            first.body
+        );
+        // The single use is still there: the next fill is admitted, not
+        // sent for approval.
+        let second = r.login(false).await;
+        assert_eq!(
+            second.json()["status"],
+            "field_not_found",
+            "{code}: {}",
+            second.body
+        );
+        assert_ne!(second.json()["status"], "pending_approval");
+        assert!(r.notices.prompts.lock().unwrap().is_empty(), "{code}");
+        assert!(r.fill_frames().is_empty(), "{code}");
+        assert_eq!(r.check_frames().len(), 2, "{code}");
+        assert_secret_free(&r.audit_text());
+    }
 }
 
 #[tokio::test]
@@ -761,6 +857,7 @@ fn mark_stale(r: &Rig) {
         selectors_ignored: false,
         browser_product: None,
     };
+    assert!(!r.registry.record_fill(&used, NOW).newly_stale);
     assert!(r.registry.record_fill(&used, NOW).newly_stale);
 }
 
@@ -783,6 +880,129 @@ async fn req_tch_008_stale_refusal_gives_the_grant_use_back() {
         r.drift_notices().is_empty(),
         "no notice for a stale refusal"
     );
+}
+
+#[tokio::test]
+async fn req_tch_008_a_grantless_fill_on_a_stale_site_is_refused_before_any_grant_request() {
+    let r = rig(Stub::at(PAGE), Some(Rung::Milliseconds), Grants::None).await;
+    mark_stale(&r);
+    let before = r.registry_bytes();
+    let reply = r.login(false).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(
+        reply.json(),
+        json!({
+            "status": "field_not_found", "fields_filled": [],
+            "detail": "method_stale", "rung": "milliseconds",
+        })
+    );
+    assert!(r.broker.pending_grant_requests().is_empty());
+    assert!(r.notices.prompts.lock().unwrap().is_empty(), "no prompt");
+    assert!(r.drift_notices().is_empty());
+    assert!(r.check_frames().is_empty() && r.fill_frames().is_empty());
+    let fills = r.fill_entries();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0]["detail_code"], "method_stale");
+    assert!(fills[0]["grant_request_id"].is_null(), "{}", fills[0]);
+    assert!(
+        !r.audit_values()
+            .iter()
+            .any(|v| v["event"] == "grant_request"),
+        "{}",
+        r.audit_text()
+    );
+    assert_eq!(r.registry_bytes(), before, "a refusal writes nothing");
+
+    // A TOTP-only fill never consults the method and still asks.
+    let totp = r.fill(json!([{"kind": "totp"}]), false).await;
+    assert_eq!(totp.json()["status"], "pending_approval", "{}", totp.body);
+
+    // The scheme rule comes first: an http claim is refused for that.
+    let http = r
+        .post(
+            "/v1/fill",
+            json!({
+                "item_id": r.item_id,
+                "target": {"cdp_target_id": "t1", "expected_origin": "http://example.com"},
+                "fields": [{"kind": "username"}, {"kind": "password"}],
+                "submit": false,
+            }),
+        )
+        .await;
+    assert_ne!(http.json()["detail"], "method_stale", "{}", http.body);
+}
+
+#[tokio::test]
+async fn req_tch_011_an_explicit_grant_request_on_a_stale_site_names_no_rung() {
+    let r = rig(Stub::at(PAGE), Some(Rung::Milliseconds), Grants::None).await;
+    mark_stale(&r);
+    let reply = r
+        .post(
+            "/v1/grants",
+            json!({
+                "item_id": r.item_id,
+                "target": {"cdp_target_id": "t1", "expected_origin": "https://example.com"},
+            }),
+        )
+        .await;
+    assert_eq!(reply.json()["state"], "pending", "{}", reply.body);
+    let prompts = r.notices.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].rung, None, "a stale method names no rung");
+    let pending = r.broker.pending_grant_requests();
+    assert_eq!(r.broker.approval_prompt(&pending[0]).unwrap().rung, None);
+}
+
+#[tokio::test]
+async fn req_tch_008_a_live_grant_on_a_stale_site_is_reused_and_its_fill_spends_nothing() {
+    // #423 returns a matching live grant from `POST /v1/grants`. On a
+    // stale site that reuse stands: the request carries no field kinds,
+    // so it is not refused (a TOTP-only fill still works), and the
+    // username or password fill the grant then admits is refused with
+    // `method_stale` before any value is sent, giving the use back.
+    let r = rig(Stub::at(PAGE), Some(Rung::Milliseconds), Grants::Once).await;
+    mark_stale(&r);
+    let ask = || {
+        r.post(
+            "/v1/grants",
+            json!({
+                "item_id": r.item_id,
+                "target": {"cdp_target_id": "t1", "expected_origin": "https://example.com"},
+            }),
+        )
+    };
+    let first = ask().await;
+    assert_eq!(first.json()["state"], "granted", "{}", first.body);
+    let reply = r.login(false).await;
+    assert_eq!(reply.json()["detail"], "method_stale", "{}", reply.body);
+    let again = ask().await;
+    assert_eq!(
+        again.json()["state"],
+        "granted",
+        "the use is still there: {}",
+        again.body
+    );
+    assert_eq!(again.json()["grant_id"], first.json()["grant_id"]);
+    assert!(
+        r.notices.prompts.lock().unwrap().is_empty(),
+        "no one is prompted"
+    );
+    assert!(r.broker.pending_grant_requests().is_empty());
+    assert!(r.check_frames().is_empty() && r.fill_frames().is_empty());
+    assert_secret_free(&r.audit_text());
+}
+
+#[tokio::test]
+async fn req_tch_008_clear_stale_lets_fills_ask_again() {
+    let r = rig(Stub::at(PAGE), Some(Rung::Milliseconds), Grants::None).await;
+    mark_stale(&r);
+    assert_eq!(r.login(false).await.json()["detail"], "method_stale");
+    r.registry.clear_stale("example.com").unwrap();
+    let reply = r.login(false).await;
+    assert_eq!(reply.json()["status"], "pending_approval", "{}", reply.body);
+    let prompts = r.notices.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].rung, Some("milliseconds"));
 }
 
 #[tokio::test]

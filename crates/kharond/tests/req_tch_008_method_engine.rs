@@ -39,6 +39,9 @@ struct Stub {
     trees: Vec<(&'static str, &'static str)>,
     /// `description` of an in-page exception for the fill call.
     fill_exception: Option<&'static str>,
+    /// `description` of an in-page exception for the value-free pre-check
+    /// call (#393); the fill call never runs after one.
+    check_exception: Option<&'static str>,
     /// What `methodProbe` reports.
     pw_connected: Option<bool>,
 }
@@ -49,6 +52,7 @@ impl Stub {
             url,
             trees: vec![("l1", url)],
             fill_exception: None,
+            check_exception: None,
             pw_connected: None,
         }
     }
@@ -100,7 +104,20 @@ async fn cdp_stub(stub: Stub) -> (String, Received) {
                 let decl = msg["params"]["functionDeclaration"]
                     .as_str()
                     .unwrap_or_default();
-                let value = if decl.contains("function fillInPage") {
+                let check = msg["params"]["arguments"][7]["value"] == json!(true);
+                let value = if decl.contains("function fillInPage") && check {
+                    if let Some(description) = stub.check_exception {
+                        let mut r = json!({ "id": msg["id"], "result": {
+                            "exceptionDetails": { "exception": { "description": description } }
+                        } });
+                        if let Some(s) = msg.get("sessionId") {
+                            r["sessionId"] = s.clone();
+                        }
+                        ws.send(Message::Text(r.to_string())).await.unwrap();
+                        continue;
+                    }
+                    json!({ "checked": true })
+                } else if decl.contains("function fillInPage") {
                     if let Some(description) = stub.fill_exception {
                         let r = json!({ "id": msg["id"], "result": {
                             "exceptionDetails": { "exception": { "description": description } }
@@ -179,6 +196,20 @@ impl Rig {
                 m["params"]["functionDeclaration"]
                     .as_str()
                     .is_some_and(|d| d.contains("function fillInPage"))
+                    && m["params"]["arguments"][7]["value"] != json!(true)
+            })
+            .collect()
+    }
+
+    /// The value-free pre-check calls (#393).
+    fn check_frames(&self) -> Vec<Value> {
+        self.frames("Runtime.callFunctionOn")
+            .into_iter()
+            .filter(|m| {
+                m["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("function fillInPage"))
+                    && m["params"]["arguments"][7]["value"] == json!(true)
             })
             .collect()
     }
@@ -561,6 +592,98 @@ async fn req_tch_008_in_page_codes_map() {
         assert_eq!(used.domain, "example.com");
         assert!(p.values_sent.get());
     }
+}
+
+#[tokio::test]
+async fn req_tch_393_the_pre_check_carries_no_value_and_its_refusal_sends_none() {
+    // A passing pre-check comes first and carries kinds only.
+    let rig0 = rig(Stub::at(PAGE)).await;
+    let source = FixedSource::new(Some(lookup(one_leg(
+        Rung::Milliseconds,
+        SuccessCheck::None {},
+    ))));
+    let p = plan(both_fields(), Some(source), false, false);
+    let out = rig0.engine.fill(&p, &rig0.ctx, false).await;
+    assert_eq!(out.status(), "filled", "{out:?}");
+    let checks = rig0.check_frames();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(rig0.fill_frames().len(), 1);
+    let check_text = serde_json::to_string(&checks[0]).unwrap();
+    assert!(!check_text.contains(USER_CANARY) && !check_text.contains(PW_CANARY));
+    for f in arg(&checks[0], 1).as_array().unwrap() {
+        assert!(f.get("value").is_none() && f["selector"].is_null(), "{f}");
+    }
+    assert_eq!(
+        arg(&checks[0], 3),
+        &json!(true),
+        "the forced submit is checked"
+    );
+    assert_eq!(
+        arg(&checks[0], 6),
+        arg(&rig0.fill_frames()[0], 6),
+        "same leg"
+    );
+    assert_eq!(arg(&rig0.fill_frames()[0], 7), &json!(false));
+    let order: Vec<bool> = rig0
+        .frames("Runtime.callFunctionOn")
+        .iter()
+        .filter(|m| {
+            m["params"]["functionDeclaration"]
+                .as_str()
+                .is_some_and(|d| d.contains("function fillInPage"))
+        })
+        .map(|m| arg(m, 7) == &json!(true))
+        .collect();
+    assert_eq!(order, vec![true, false], "check, then fill");
+
+    // A refusal at the pre-check leaves the values unsent.
+    for (description, want, end) in [
+        (
+            "Error: kharon:method_drift:2",
+            FillOutcome::MethodDrift { step: 2 },
+            MethodEnd::Drift { step: 2 },
+        ),
+        (
+            "Error: kharon:method_not_ready:1",
+            FillOutcome::MethodNotReady { step: 1 },
+            MethodEnd::NotReady { step: 1 },
+        ),
+        (
+            "Error: kharon:method_wrong_page",
+            FillOutcome::MethodWrongPage,
+            MethodEnd::WrongPage,
+        ),
+    ] {
+        let mut stub = Stub::at(PAGE);
+        stub.check_exception = Some(description);
+        let rig = rig(stub).await;
+        let source = FixedSource::new(Some(lookup(one_leg(
+            Rung::Milliseconds,
+            SuccessCheck::None {},
+        ))));
+        let p = plan(both_fields(), Some(source), true, false);
+        let out = rig.engine.fill(&p, &rig.ctx, false).await;
+        assert_eq!(out, want, "{description}");
+        assert!(!p.values_sent.get(), "{description}: values unsent");
+        assert_eq!(p.method.get().unwrap().end, end);
+        assert_eq!(rig.check_frames().len(), 1);
+        assert!(rig.fill_frames().is_empty(), "{description}");
+        let text = rig.all_text();
+        assert!(
+            !text.contains(USER_CANARY) && !text.contains(PW_CANARY),
+            "{description}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn req_tch_393_no_pre_check_without_a_method() {
+    let rig = rig(Stub::at(PAGE)).await;
+    let p = plan(both_fields(), None, false, false);
+    let out = rig.engine.fill(&p, &rig.ctx, false).await;
+    assert_eq!(out.status(), "filled", "{out:?}");
+    assert!(rig.check_frames().is_empty());
+    assert_eq!(rig.fill_frames().len(), 1);
 }
 
 #[tokio::test]

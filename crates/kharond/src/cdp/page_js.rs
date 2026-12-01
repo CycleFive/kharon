@@ -65,6 +65,15 @@
 ///    button once, after every field and the budget check. Leaves
 ///    `globalThis.__kharonMethodPw` for [`METHOD_PROBE_IN_PAGE`].
 ///
+/// 8. `checkOnly` — #393 value-free pre-check, leg mode only. When true,
+///    `fields` carries kinds and no values; the call runs every check
+///    above (origin, secure context, top frame, then the leg's path,
+///    drift and readiness checks) and returns `{ checked: true }`
+///    without writing, submitting or recording anything. The broker
+///    sends it before the call that carries the values, so a refusal
+///    found here leaves the values in the broker and the grant use
+///    unspent. The fill call that follows runs the same checks again.
+///
 /// Clear-on-failure (SPEC §2, #101): when a field fails after earlier
 /// fields were written, every element this call wrote is blanked
 /// (native setter, `input` + `change`, as for the write) before the
@@ -73,7 +82,7 @@
 ///
 /// Returns `{ results: [{ kind, filled: true }] }` by value.
 pub const FILL_IN_PAGE: &str = r#"
-function fillInPage(specs, fields, expectedTopOrigin, submitRequested, budgetMs, scrubRequested, leg) {
+function fillInPage(specs, fields, expectedTopOrigin, submitRequested, budgetMs, scrubRequested, leg, checkOnly) {
   "use strict";
 
   function fail(code) {
@@ -271,6 +280,13 @@ function fillInPage(specs, fields, expectedTopOrigin, submitRequested, budgetMs,
       if (legEls[i].matches(":disabled")) fail("method_not_ready:" + leg.fills[i].index);
     }
     if (legClickEl && legClickEl.matches(":disabled")) fail("method_not_ready:" + legSubmit.index);
+  }
+
+  // #393: the value-free pre-check ends here, before any write. Only
+  // the leg's checks above ran; nothing is written, submitted or kept.
+  if (checkOnly === true) {
+    if (!leg) fail("method_wrong_page");
+    return { checked: true };
   }
 
   const results = [];
@@ -1302,6 +1318,69 @@ for (const [name, [mutate, want]] of Object.entries(cases)) {
   p.fills[1].expect = ex("input", null, "pw", "pass");
   p.pw.type = "text";
   eq(p.code(true), "method_drift:1", "password:true forces type");
+  p.untouched();
+}
+"##,
+        );
+    }
+
+    #[test]
+    fn req_tch_393_check_only_writes_nothing_and_throws_the_same_codes() {
+        run_leg_harness(
+            "check_only",
+            r##"
+const check = (p, submit) => {
+  env("/login", p.map, p.invalid);
+  // the pre-check sends kinds only: no value and no selector
+  const fields = p.fields().map((f) => ({ kind: f.kind, selector: null }));
+  return fillInPage(specs, fields, origin, submit, 0, false, p.leg(), true);
+};
+const code = (p, submit) => {
+  try { check(p, submit); } catch (e) { return (e && e.kharonCode) || e.message; }
+  return "returned";
+};
+{
+  const p = new Page();
+  const r = check(p, true);
+  eq(r.checked, true, "checked");
+  eq(r.results, undefined, "no results");
+  p.untouched();
+  eq(p.form.submits, 0, "no submit");
+  eq(globalThis.__kharonMethodPw, undefined, "nothing recorded");
+}
+{
+  const p = new Page();
+  p.map.delete("#pw");
+  eq(code(p, true), "method_drift:1", "drift");
+  p.untouched();
+}
+{
+  const p = new Page();
+  p.pw.disabled = true;
+  eq(code(p, true), "method_not_ready:1", "not ready");
+  p.untouched();
+}
+{
+  const p = new Page();
+  p.path = "/other";
+  eq(code(p, true), "method_wrong_page", "wrong page");
+  p.untouched();
+}
+{
+  const p = new Page();
+  p.submit = { index: 2, via: "click", selectors: ["#missing"], expect: null };
+  eq(code(p, true), "method_drift:2", "submit target checked when submitting");
+  eq(code(p, false), "returned", "and not when not");
+  p.untouched();
+}
+{
+  // without a leg there is nothing to check
+  const p = new Page();
+  env("/login", p.map);
+  let got = "returned";
+  try { fillInPage(specs, [], origin, false, 0, false, null, true); }
+  catch (e) { got = (e && e.kharonCode) || e.message; }
+  eq(got, "method_wrong_page", "no leg");
   p.untouched();
 }
 "##,

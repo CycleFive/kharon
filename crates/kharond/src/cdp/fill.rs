@@ -778,6 +778,63 @@ impl FillEngine {
             None => return FillOutcome::Error("createIsolatedWorld lacked context id".into()),
         };
 
+        // #393: in leg mode, a value-free pre-check first. The same
+        // function runs the leg's path, drift and readiness checks with
+        // kinds only, before `values_sent` is marked, so a refusal here
+        // sends no value and gives the grant use back (REQ-APR-008).
+        // One more round trip per method fill. The fill call below
+        // repeats every check in the task that writes.
+        if method.is_some() {
+            let check_fields: Vec<Value> = field_args
+                .iter()
+                .map(|f| json!({ "kind": f["kind"], "selector": Value::Null }))
+                .collect();
+            if matches!(page_budget(deadline, Instant::now()), PageBudget::Exhausted) {
+                return FillOutcome::Timeout;
+            }
+            let check = session
+                .request_with_timeout(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "functionDeclaration": FILL_IN_PAGE,
+                        "executionContextId": context_id,
+                        "arguments": [
+                            { "value": specs },
+                            { "value": check_fields },
+                            { "value": expected_top_origin },
+                            { "value": submit },
+                            { "value": 0 },
+                            { "value": false },
+                            { "value": leg },
+                            { "value": true },
+                        ],
+                        "returnByValue": true,
+                        "awaitPromise": false,
+                    }),
+                    std::time::Duration::from_secs(10),
+                )
+                .await;
+            match check {
+                Err(CdpError::Protocol { code, message }) => {
+                    return map_context_error(code, &message);
+                }
+                Err(CdpError::Timeout) => {
+                    return FillOutcome::Error("method pre-check timed out".into());
+                }
+                Err(e) => return FillOutcome::Error(e.to_string()),
+                Ok(r) => {
+                    if let Some(exception) = r.get("exceptionDetails") {
+                        let description = exception
+                            .get("exception")
+                            .and_then(|e| e.get("description"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        return classify_exception(description);
+                    }
+                }
+            }
+        }
+
         // #118: convert what is left of the REQ-API-009 deadline into
         // the page-side relative budget at the last moment, so the
         // setup above is charged against it. Only a zero remainder is
@@ -809,6 +866,7 @@ impl FillEngine {
                         { "value": budget_ms },
                         { "value": scrub.is_some() },
                         { "value": leg },
+                        { "value": false },
                     ],
                     "returnByValue": true,
                     "awaitPromise": false,

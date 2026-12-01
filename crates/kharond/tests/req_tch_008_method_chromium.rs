@@ -482,9 +482,9 @@ async fn req_tch_008_two_step_login_runs_leg_by_leg() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn req_tch_008_drift_variant_types_nothing_and_goes_stale() {
+async fn req_tch_008_drift_variant_types_nothing_and_a_repeat_goes_stale() {
     let Some(rig) = Rig::start(
-        "req_tch_008_drift_variant_types_nothing_and_goes_stale",
+        "req_tch_008_drift_variant_types_nothing_and_a_repeat_goes_stale",
         Login::Form,
     )
     .await
@@ -506,6 +506,16 @@ async fn req_tch_008_drift_variant_types_nothing_and_goes_stale() {
         "the renamed password field was left empty"
     );
     assert_eq!(tab.path().await.as_deref(), Some("/form"));
+    // #393: the first drift refuses only this fill.
+    let entry = rig.entry();
+    assert!(entry.stale.is_none(), "{entry:?}");
+    assert_eq!(entry.first_drift.as_ref().map(|d| d.step), Some(step));
+    assert_eq!(entry.last_result, Some(LastResult::Drift { step }));
+
+    // A repeat marks it stale, still typing nothing.
+    let out = rig.fill(&tab, &BOTH, false).await;
+    assert_eq!(out, FillOutcome::MethodDrift { step }, "{out:?}");
+    assert_eq!(tab.value_of("input[name=user]").await.as_deref(), Some(""));
     let entry = rig.entry();
     assert_eq!(
         entry.stale.as_ref().map(|s| s.step),
@@ -570,6 +580,10 @@ async fn req_tch_008_two_step_leg_two_renamed_is_drift_on_leg_two() {
         "nothing was typed"
     );
     assert_eq!(tab.path().await.as_deref(), Some("/two-step/password"));
+    let entry = rig.entry();
+    assert!(entry.stale.is_none(), "one drift: {entry:?}");
+    let out = rig.fill(&tab, &[FieldKind::Password], false).await;
+    assert_eq!(out, FillOutcome::MethodDrift { step }, "{out:?}");
     let entry = rig.entry();
     assert_eq!(
         entry.stale.as_ref().map(|s| s.step),

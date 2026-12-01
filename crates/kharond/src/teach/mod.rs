@@ -3,6 +3,6 @@
 pub mod registry;
 
 pub use registry::{
-    Checked, EditRefusal, Entry, ImportFlags, ImportRefusal, LastResult, Recorded, Stale,
-    TeachRegistry, WithHook, site_key,
+    Checked, DRIFT_REPEAT_WINDOW, EditRefusal, Entry, FirstDrift, ImportFlags, ImportRefusal,
+    LastResult, Recorded, Stale, TeachRegistry, WithHook, site_key,
 };

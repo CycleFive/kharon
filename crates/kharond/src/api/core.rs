@@ -1529,14 +1529,31 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
             }
             Err(Unresolved::Refused(status)) => status,
             Err(Unresolved::NeedsApproval) => {
-                let (status, id, observed) = self
-                    .pending_for_fill(agent, &req, deadline, &client_ip)
-                    .await?;
-                grant_request_id = id;
-                // #67: the observed origin is the outcome entry's
-                // live_origin, as when the engine reads it.
-                live_origin = observed;
-                status
+                // #393: a fill a stale method will refuse is refused
+                // here, before a grant request exists, so the owner is
+                // never asked to approve it. The scheme rule (#180
+                // item 3) is checked first, as in `pending_for_fill`.
+                let stale = if self.claim_pre_refused(&req.expected_origin) {
+                    None
+                } else {
+                    self.stale_method_refusal(&req)
+                };
+                match stale {
+                    Some(used) => {
+                        method_used = Some(used);
+                        FillStatus::Engine(FillOutcome::MethodStale)
+                    }
+                    None => {
+                        let (status, id, observed) = self
+                            .pending_for_fill(agent, &req, deadline, &client_ip)
+                            .await?;
+                        grant_request_id = id;
+                        // #67: the observed origin is the outcome entry's
+                        // live_origin, as when the engine reads it.
+                        live_origin = observed;
+                        status
+                    }
+                }
             }
             Ok((plan, generation, grant_id)) => {
                 admitted_grant = Some(grant_id.clone());
@@ -1727,10 +1744,43 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
         }
     }
 
+    /// Whether a grantless fill is refused with `method_stale` before a
+    /// grant request is created (#393, following #180 item 3). The
+    /// claim alone decides, with no live peek: a fill admitted later
+    /// must have a live page on the claimed origin, and the engine
+    /// refuses every username or password fill on a stale method's
+    /// site, so a stale entry for the claim's site means the fill
+    /// cannot succeed. A fill that asks for neither role never consults
+    /// the method and is not refused. Re-checking a stale method is the
+    /// owner's to start (`kharon teach clear-stale` or a re-import),
+    /// never a grant approval. The returned use records nothing in the
+    /// registry; it carries the rung for the reply and the audit entry.
+    fn stale_method_refusal(&self, req: &FillRequest) -> Option<MethodUse> {
+        if !req
+            .fields
+            .iter()
+            .any(|(k, _)| matches!(k, FieldKind::Username | FieldKind::Password))
+        {
+            return None;
+        }
+        let (domain, rung) = self
+            .teach_registry
+            .as_ref()?
+            .stale_for_origin(&req.expected_origin)?;
+        Some(MethodUse {
+            domain,
+            rung,
+            end: MethodEnd::Stale,
+            selectors_ignored: req.fields.iter().any(|(_, sel)| sel.is_some()),
+            browser_product: None,
+        })
+    }
+
     /// The approval prompt for `request`, naming the rung of the login
     /// method taught for the origin it observed (#382). Every owner
     /// listing and the ntfy publish go through here;
-    /// [`GrantRequest::prompt`] alone knows no registry.
+    /// [`GrantRequest::prompt`] alone knows no registry. A stale method
+    /// names no rung (#393): fills on its site are all refused.
     pub fn approval_prompt(&self, request: &GrantRequest) -> Option<super::grant::ApprovalPrompt> {
         let mut prompt = request.prompt()?;
         prompt.rung = self

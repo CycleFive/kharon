@@ -340,6 +340,12 @@ async fn req_tch_010_import_then_list_show_override_clear_remove() {
         selectors_ignored: false,
         browser_product: None,
     };
+    // (#393: a drift marks it stale only when it repeats)
+    assert!(
+        !rig.registry
+            .record_fill(&used, "2026-11-24T10:00:00Z")
+            .newly_stale
+    );
     assert!(
         rig.registry
             .record_fill(&used, "2026-11-24T10:00:00Z")
@@ -605,6 +611,7 @@ async fn audit_failure_changes_nothing() {
         selectors_ignored: false,
         browser_product: None,
     };
+    rig.registry.record_fill(&used, "2026-11-24T10:00:00Z");
     rig.registry.record_fill(&used, "2026-11-24T10:00:00Z");
     let before = rig.registry.list();
     assert!(before[0].1.stale.is_some());

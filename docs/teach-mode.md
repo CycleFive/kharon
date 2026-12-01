@@ -131,7 +131,7 @@ Strongest protection ("Strongest protection"), the best that kharon could do for
 | `agent_continues` | The agent has to continue after the fill. This is the case for two-step logins, logins with a captcha or a one-time-code step, and one-page logins where the password field was not in a form and no Enter key and no click on a button followed it. |
 | `needs_person` | A person has to look at the recording. This includes a two-step login whose password step is changed by the page, unless the change is a digest the program can name. With a named digest, the result is `agent_continues` and a note names the digest. |
 
-"Network swap" says whether the password was found, as typed or encoded but not hashed, in exactly one stored request. Such a login might let kharon put the password in as the request leaves the browser, so the page never holds it. kharon cannot do this yet. The line records which logins might allow it.
+"Network swap" records whether the password was found, as typed or encoded but not hashed, in exactly one stored request.
 
 Flags, each printed as "Flag:" with a sentence:
 
@@ -328,7 +328,7 @@ Check a file with `kharon-teach show <FILE>` before you import it. For each fill
 
 ## What is not built yet
 
-- Putting the password into the page without it ever sitting there, by swapping it into the request as it leaves the browser (rung 1 of #361, tracked in #384). Today the strongest rung is `milliseconds`: the password is in the page for the milliseconds between the fill and the submit.
+- Putting the password into the page without it ever sitting there, by swapping it into the request as it leaves the browser (rung 1 of #361). This rung is not planned (see #384/#394). Today the strongest rung is `milliseconds`: the password is in the page for the milliseconds between the fill and the submit.
 - Logins with a one-time code. A recording notes the `otp_step` flag. A method has no step for it.
 - Sharing methods between brokers. A method lives in one broker's registry. Copy the file and import it on the other one.
 - Converting a login that needs a person (`unrecognized`, or a `transformed` login with no named digest). These are written by hand.

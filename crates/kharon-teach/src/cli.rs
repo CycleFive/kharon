@@ -302,7 +302,7 @@ pub fn summary(r: &Recording) -> String {
     ));
     out.push(
         if r.classification.network_swap_candidate {
-            "Network swap: this login looks like one where the password can be put in at the network level."
+            "Network swap: the password was found, as typed or encoded but not hashed, in exactly one stored request."
         } else {
             "Network swap: this login does not look like a candidate."
         }
@@ -680,7 +680,9 @@ pub(crate) mod tests {
         );
         assert!(s.contains("password is in the page for milliseconds"));
         assert!(s.contains("A captcha"));
-        assert!(s.contains("Network swap: this login looks like"));
+        assert!(s.contains(
+            "Network swap: the password was found, as typed or encoded but not hashed, in exactly one stored request."
+        ));
         assert!(s.contains("Note: a classifier note"));
         assert!(s.contains("Caution"));
         assert!(s.contains("5 typed value(s)"));

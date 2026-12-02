@@ -230,7 +230,7 @@ impl AgentV2State {
 pub async fn run_agent_v2(
     params: &AgentParams,
     state: &mut AgentV2State,
-    on_auth: &mut dyn FnMut(),
+    on_auth: &mut (dyn FnMut() + Send),
 ) -> Result<(), ClientError> {
     if state.version == WIRE_VERSION {
         let session = connect_and_auth(params).await?;
@@ -692,6 +692,11 @@ where
             };
             if hello.peer_version == WIRE_VERSION {
                 // A v1-shaped answer to a v2 offer: a v1-only broker.
+                // A refusal is a refusal in either version, though —
+                // only the protocol answer means "I don't speak v2".
+                if hello.status == AUTH_UNAUTHORIZED {
+                    return Err(ClientError::Unauthorized.into());
+                }
                 return Err(FinishError::Downgrade);
             }
             match hello.status {

@@ -3,6 +3,7 @@
 //! delivers every byte exactly once, in order, in both directions.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use kharon_connector::{BrokerSession, agent_core, spawn_broker_v2};
@@ -213,6 +214,116 @@ async fn req_arch_006_overflow_while_parked_closes_that_stream_only() {
     assert!(!pair.broker.is_dead(), "overflow must not kill the session");
     survivor.write_all(b"still-here").await.unwrap();
     assert_eq!(read_n(&mut survivor, 10).await, b"still-here");
+}
+
+/// A v1-only broker: it parses hellos as v1, answers a v2 offer with
+/// a v1-shaped `AUTH_PROTOCOL` and closes, and serves v1 sessions.
+async fn v1_only_broker() -> (
+    SocketAddr,
+    [u8; 32],
+    Arc<std::sync::Mutex<Vec<BrokerSession>>>,
+) {
+    use kharon_connector::{
+        AUTH_OK, AUTH_PROTOCOL, read_client_hello, server_config_from_pem, spawn_broker,
+        write_server_hello,
+    };
+    use rcgen::generate_simple_self_signed;
+    let certified = generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let pin = kharon_connector::pin_of_der(certified.cert.der());
+    let config =
+        server_config_from_pem(certified.cert.pem().as_bytes(), certified.key_pair.serialize_pem().as_bytes())
+            .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sessions = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let slot = Arc::clone(&sessions);
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let slot = Arc::clone(&slot);
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let Ok(_hello) = read_client_hello(&mut tls).await else {
+                    // Not a v1 hello: a v1-shaped refusal, then close.
+                    let _ = write_server_hello(&mut tls, AUTH_PROTOCOL).await;
+                    return;
+                };
+                if write_server_hello(&mut tls, AUTH_OK).await.is_err() {
+                    return;
+                }
+                let session = spawn_broker(tls);
+                slot.lock().unwrap().push(session.clone());
+                session.closed().await;
+            });
+        }
+    });
+    (addr, pin, sessions)
+}
+
+#[tokio::test]
+async fn req_arch_006_v2_agent_downgrades_against_a_v1_only_broker() {
+    use kharon_connector::{AgentParams, AgentV2State, Transport, run_agent_v2};
+    use zeroize::Zeroizing;
+    let cdp = echo_server().await;
+    let (broker, pin, sessions) = v1_only_broker().await;
+    let params = AgentParams {
+        transport: Transport::Tls {
+            broker,
+            host: None,
+        },
+        server_name: "127.0.0.1".into(),
+        pin,
+        agent_id: "assistant".into(),
+        token: Zeroizing::new("test-token".to_owned()),
+        cdp,
+        devtools: None,
+        proxy: None,
+        proxy_creds: None,
+        outer_roots: None,
+    };
+    assert_eq!(
+        AgentV2State::default().offered_version(),
+        kharon_connector::WIRE_VERSION_V2
+    );
+    let agent = tokio::spawn(async move {
+        let mut state = AgentV2State::default();
+        let mut authed = false;
+        let result = run_agent_v2(&params, &mut state, &mut || authed = true).await;
+        (state, authed, result)
+    });
+
+    // The session that lands is a v1 session (the broker only speaks
+    // v1), and it relays bytes.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let session = loop {
+        if let Some(s) = sessions.lock().unwrap().first().cloned() {
+            break s;
+        }
+        assert!(std::time::Instant::now() < deadline, "no session landed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(session.version(), kharon_connector::WIRE_VERSION);
+    let mut io = session.open_stream().await.unwrap();
+    io.write_all(b"v1-bytes").await.unwrap();
+    assert_eq!(read_n(&mut io, 8).await, b"v1-bytes");
+
+    session.shutdown();
+    let (state, authed, _) = tokio::time::timeout(Duration::from_secs(10), agent)
+        .await
+        .expect("the agent did not notice the shutdown")
+        .unwrap();
+    assert!(authed, "the downgrade retry authenticated");
+    assert_eq!(
+        state.offered_version(),
+        kharon_connector::WIRE_VERSION,
+        "the state downgraded to v1 for the life of the process"
+    );
 }
 
 #[tokio::test]

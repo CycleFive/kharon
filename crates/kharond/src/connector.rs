@@ -1303,6 +1303,32 @@ async fn serve_v2<S>(
     tokio::pin!(expiry);
     let mut parked_deadline: Option<Instant> = None;
     let teardown = loop {
+        // State is evaluated at the top of every pass, not only on a
+        // `changed()` wake: a transport that detached before this task
+        // first waited has already changed, and no second change is
+        // coming to wake it.
+        if session.epoch() != my_epoch {
+            // A takeover attached a newer transport. It owns the core;
+            // this task leaves without a report.
+            break false;
+        }
+        if session.is_dead() {
+            break true;
+        }
+        if session.transport_up() {
+            if parked_deadline.take().is_some() {
+                hub.mark_attached(&agent_id, id);
+            }
+        } else if parked_deadline.is_none() {
+            let now = Instant::now();
+            let mut deadline = now + GRACE_WINDOW;
+            if let Some(exp) = expires_at {
+                let left = Duration::from_secs(exp.saturating_sub(unix_now()));
+                deadline = deadline.min(now + left);
+            }
+            parked_deadline = Some(deadline);
+            hub.mark_parked(&agent_id, id, deadline);
+        }
         let grace = async {
             match parked_deadline {
                 Some(d) => tokio::time::sleep_until(d).await,
@@ -1326,29 +1352,7 @@ async fn serve_v2<S>(
                 session.shutdown();
                 break true;
             }
-            () = session.changed() => {
-                if session.epoch() != my_epoch {
-                    // A takeover attached a newer transport. It owns
-                    // the core; this task leaves without a report.
-                    break false;
-                }
-                if session.is_dead() {
-                    break true;
-                }
-                if session.transport_up() {
-                    parked_deadline = None;
-                    hub.mark_attached(&agent_id, id);
-                } else {
-                    let now = Instant::now();
-                    let mut deadline = now + GRACE_WINDOW;
-                    if let Some(exp) = expires_at {
-                        let left = Duration::from_secs(exp.saturating_sub(unix_now()));
-                        deadline = deadline.min(now + left);
-                    }
-                    parked_deadline = Some(deadline);
-                    hub.mark_parked(&agent_id, id, deadline);
-                }
-            }
+            () = session.changed() => {}
         }
     };
     if teardown && hub.remove_if(&agent_id, id) {
@@ -2053,5 +2057,295 @@ mod tests {
             hub.resume_attach("assistant", "hash1", None, None, Some("hash2".into()))
                 .is_none()
         );
+    }
+
+    // ---- REQ-ARCH-006 end to end: real TLS, real Hub, agent core ----
+
+    use kharon_connector::{
+        AgentCore, ServerHelloV2, TlsVersions, agent_core, connect_pinned_stream,
+        read_server_hello_v2, write_client_hello_v2,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    struct V2Rig {
+        hub: Arc<Hub>,
+        events: Arc<Mutex<Vec<String>>>,
+        addr: SocketAddr,
+        pin: [u8; 32],
+        plain: String,
+    }
+
+    async fn v2_rig() -> V2Rig {
+        let floor = ParamFloor {
+            m_cost: 8,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let argon = argon2::Argon2::new(
+            argon2::Algorithm::Argon2id,
+            argon2::Version::V0x13,
+            argon2::Params::new(8, 1, 1, None).unwrap(),
+        );
+        let (secret, hash) = generate_tunnel_with(&argon, "assistant");
+        let plain = secret.expose_secret().clone();
+        let store =
+            TokenStore::with_floor_and_prefix([("assistant", hash.as_str())], &floor, TUNNEL_PREFIX)
+                .unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let hub = Arc::new(Hub::with_events(
+            store,
+            Arc::new(move |e| sink.lock().unwrap().push(format!("{e}"))),
+        ));
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pin = kharon_connector::pin_of_der(certified.cert.der());
+        let server_cfg = kharon_connector::server_config_from_pem_with(
+            certified.cert.pem().as_bytes(),
+            certified.key_pair.serialize_pem().as_bytes(),
+            TlsVersions::Tls13Only,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(accept(listener, server_cfg, Arc::clone(&hub)));
+        V2Rig {
+            hub,
+            events,
+            addr,
+            pin,
+            plain,
+        }
+    }
+
+    fn event_count(events: &Mutex<Vec<String>>, needle: &str) -> usize {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.contains(needle))
+            .count()
+    }
+
+    async fn echo_server() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// One v2 dial + auth against the rig's listener.
+    async fn dial_v2(
+        rig: &V2Rig,
+        resume: Option<&[u8]>,
+    ) -> (tokio_rustls::client::TlsStream<TcpStream>, ServerHelloV2) {
+        let tcp = TcpStream::connect(rig.addr).await.unwrap();
+        let mut tls = connect_pinned_stream("localhost", rig.pin, tcp, TlsVersions::Tls13Only)
+            .await
+            .unwrap();
+        write_client_hello_v2(&mut tls, "assistant", &rig.plain, resume)
+            .await
+            .unwrap();
+        let hello = read_server_hello_v2(&mut tls).await.unwrap();
+        assert_eq!(hello.status, AUTH_OK, "the v2 hello was refused");
+        (tls, hello)
+    }
+
+    /// Yield until `cond` holds (task-driven state only; the paused
+    /// clock must not be advanced by the waiting itself).
+    async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        for _ in 0..100_000 {
+            if cond() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("wait_until gave up: {what}");
+    }
+
+    async fn attach_agent(rig: &V2Rig, cdp: SocketAddr) -> (AgentCore, Vec<u8>) {
+        let (tls, hello) = dial_v2(rig, None).await;
+        let core = agent_core(cdp).unwrap();
+        core.attach(tls).await;
+        wait_until("hub connected", || rig.hub.is_connected("assistant")).await;
+        (core, hello.session_token.expect("v2 issues a session token"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn v2_drop_and_resume_end_to_end() {
+        let rig = v2_rig().await;
+        let cdp = echo_server().await;
+        let (core, token1) = attach_agent(&rig, cdp).await;
+        let since1 = rig.hub.session_since("assistant");
+
+        let mut io = rig.hub.open_stream("assistant").await.unwrap();
+        io.write_all(b"before").await.unwrap();
+        let mut buf = [0u8; 6];
+        io.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"before");
+
+        // The drop: both cores park, no detach is reported.
+        core.detach_transport();
+        wait_until("broker parked", || !rig.hub.is_connected("assistant")).await;
+        assert_eq!(event_count(&rig.events, "attached:"), 1);
+        assert_eq!(event_count(&rig.events, "detached:"), 0);
+
+        // Broker-side bytes written while parked are retained.
+        io.write_all(b"parked-bytes").await.unwrap();
+
+        // Inside the grace window, the agent redials with its token.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (tls2, hello2) = dial_v2(&rig, Some(&token1)).await;
+        assert!(hello2.resumed, "the parked session resumed");
+        let token2 = hello2.session_token.expect("rotation issues a token");
+        assert_ne!(token1, token2, "the session token rotates on resume");
+        core.attach(tls2).await;
+        wait_until("hub reconnected", || rig.hub.is_connected("assistant")).await;
+
+        let mut buf = [0u8; 12];
+        io.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"parked-bytes");
+        io.write_all(b"after").await.unwrap();
+        let mut buf = [0u8; 5];
+        io.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"after");
+
+        // A resume is neither an attach nor a detach, and the session
+        // identity/"since" survived it.
+        assert_eq!(event_count(&rig.events, "attached:"), 1);
+        assert_eq!(event_count(&rig.events, "detached:"), 0);
+        assert_eq!(rig.hub.session_since("assistant"), since1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn v2_grace_expiry_tears_down_the_parked_session() {
+        let rig = v2_rig().await;
+        let cdp = echo_server().await;
+        let (core, token1) = attach_agent(&rig, cdp).await;
+        let mut io = rig.hub.open_stream("assistant").await.unwrap();
+        io.write_all(b"x").await.unwrap();
+        let mut buf = [0u8; 1];
+        io.read_exact(&mut buf).await.unwrap();
+
+        core.detach_transport();
+        wait_until("broker parked", || !rig.hub.is_connected("assistant")).await;
+
+        // Past GRACE_WINDOW (tests are driven by the constant, never a
+        // literal) the parked core gets today's teardown.
+        tokio::time::advance(GRACE_WINDOW + Duration::from_secs(5)).await;
+        wait_until("detach reported", || {
+            event_count(&rig.events, "detached:") == 1
+        })
+        .await;
+        assert!(rig.hub.session_since("assistant").is_none());
+        let mut buf = [0u8; 1];
+        assert_eq!(
+            io.read(&mut buf).await.unwrap(),
+            0,
+            "the stream is at EOF after grace expiry"
+        );
+
+        // The old token is worthless now: a redial is a new session.
+        let (tls2, hello2) = dial_v2(&rig, Some(&token1)).await;
+        assert!(!hello2.resumed);
+        let core2 = agent_core(cdp).unwrap();
+        core2.attach(tls2).await;
+        wait_until("new session connected", || {
+            rig.hub.is_connected("assistant")
+        })
+        .await;
+        assert_eq!(event_count(&rig.events, "attached:"), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn v2_wrong_resume_token_starts_a_new_session() {
+        let rig = v2_rig().await;
+        let cdp = echo_server().await;
+        let (core, _token1) = attach_agent(&rig, cdp).await;
+        let mut io = rig.hub.open_stream("assistant").await.unwrap();
+        io.write_all(b"x").await.unwrap();
+        let mut buf = [0u8; 1];
+        io.read_exact(&mut buf).await.unwrap();
+
+        core.detach_transport();
+        wait_until("broker parked", || !rig.hub.is_connected("assistant")).await;
+
+        let junk = [0xEEu8; SESSION_TOKEN_BYTES];
+        let (tls2, hello2) = dial_v2(&rig, Some(&junk)).await;
+        assert!(!hello2.resumed, "a wrong token does not resume");
+        let core2 = agent_core(cdp).unwrap();
+        core2.attach(tls2).await;
+        wait_until("new session connected", || {
+            rig.hub.is_connected("assistant")
+        })
+        .await;
+        // The non-resuming attach evicted the parked core (#281): the
+        // old stream is dead and an attach was reported for the new one.
+        let mut buf = [0u8; 1];
+        assert_eq!(io.read(&mut buf).await.unwrap(), 0);
+        assert_eq!(event_count(&rig.events, "attached:"), 2);
+    }
+
+    /// REQ-ARCH-006 canary posture: bytes parked in a replay buffer are
+    /// live protocol state — they appear in no event, no session
+    /// metadata, and after the parked core is torn down they are never
+    /// delivered late to a later session.
+    #[tokio::test(start_paused = true)]
+    async fn v2_parked_canary_is_never_reported_or_delivered_late() {
+        const CANARY: &[u8] = b"CANARY-431-PARKED-9f2c";
+        let rig = v2_rig().await;
+        let cdp = echo_server().await;
+        let (core, _token1) = attach_agent(&rig, cdp).await;
+        let mut io = rig.hub.open_stream("assistant").await.unwrap();
+
+        core.detach_transport();
+        wait_until("broker parked", || !rig.hub.is_connected("assistant")).await;
+        io.write_all(CANARY).await.unwrap();
+
+        for line in rig.events.lock().unwrap().iter() {
+            assert!(
+                !line.contains("CANARY-431"),
+                "the canary reached a connector event: {line}"
+            );
+        }
+
+        // Grace expires with the canary still unacknowledged: it is
+        // discarded with the core.
+        tokio::time::advance(GRACE_WINDOW + Duration::from_secs(5)).await;
+        wait_until("detach reported", || {
+            event_count(&rig.events, "detached:") == 1
+        })
+        .await;
+
+        // A fresh session's stream carries none of it.
+        let (core2, _token2) = attach_agent(&rig, cdp).await;
+        let _ = core2;
+        let mut io2 = rig.hub.open_stream("assistant").await.unwrap();
+        io2.write_all(b"clean").await.unwrap();
+        let mut buf = [0u8; 5];
+        io2.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"clean");
+        for line in rig.events.lock().unwrap().iter() {
+            assert!(!line.contains("CANARY-431"));
+        }
     }
 }

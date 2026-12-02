@@ -202,6 +202,12 @@ impl AgentCore {
         self.inner.fail_all();
     }
 
+    /// Detach the current transport without ending the core: the
+    /// streams park in the replay buffers until the next attach.
+    pub fn detach_transport(&self) {
+        self.inner.detach_transport();
+    }
+
     /// Resolves when the transport state changes (attach, detach) or
     /// the core dies.
     pub async fn changed(&self) {

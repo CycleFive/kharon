@@ -77,6 +77,24 @@ const REVIEWED_STRINGS: &[(&str, &str)] = &[
     ("FillResult.detail", "fixed detail-code literal"),
     ("FillResult.rung", "fixed rung literal (#382)"),
     (
+        "FillResult.request_id",
+        "the caller's own request_id echoed, validated to [A-Za-z0-9_-]{1,64} (#430)",
+    ),
+    (
+        "FillLookup.request_id",
+        "the caller's own fill_request_id echoed, validated to [A-Za-z0-9_-]{1,64} (#430)",
+    ),
+    (
+        "FillLookup.status",
+        "fixed FillStatus or lookup literal (#430)",
+    ),
+    ("FillLookup.detail", "fixed detail-code literal (#430)"),
+    (
+        "FillLookup.fields_filled[]",
+        "fixed field-kind literal (#430)",
+    ),
+    ("FillLookup.operation", "fixed tool-name literal (#430)"),
+    (
         "FillResult.grant_request_id",
         "broker-assigned grant request id (#20)",
     ),

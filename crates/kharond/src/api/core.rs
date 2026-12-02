@@ -61,6 +61,7 @@ use super::error::{ApiError, Detail};
 use super::fill::{
     FillBackend, FillOperation, FillPolicy, FillRequest, FillResult, FillStatus, OpenError,
 };
+use super::fill_ledger::{Begin, FillLedger, FillLookup};
 use super::grant::{
     Channel, Grant, GrantAction, GrantError, GrantPolicy, GrantRequest, GrantRequestArgs,
     GrantRequestBody, GrantScope, GrantStore, GrantTerms, GrantView, RequestState,
@@ -259,6 +260,12 @@ impl AgentId {
 pub enum Request {
     /// `kharon_status` / `GET /v1/status`.
     Status,
+    /// `kharon_status` / `GET /v1/status` with `fill_request_id`
+    /// (#430, REQ-API-014): the status plus what that fill came to.
+    StatusFill {
+        /// A caller-supplied fill `request_id` (validated).
+        fill_request_id: String,
+    },
     /// `kharon_list` / `GET /v1/items?origin=`.
     List {
         /// Origin filter (REQ-API-004).
@@ -287,6 +294,11 @@ pub struct StatusBody {
     /// first `kharon_context` / fill, after a lock, and once the
     /// connection that owned it has ended.
     pub browser_context_id: Option<String>,
+    /// What the fill under the asked `fill_request_id` came to (#430,
+    /// REQ-API-014), the calling agent's fills only. Present only when
+    /// `fill_request_id` was asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill: Option<FillLookup>,
 }
 
 /// `POST /v1/context` / `kharon_context` body (REQ-ARCH-005, #65).
@@ -390,14 +402,27 @@ pub fn parse_context_body(bytes: &[u8]) -> Result<(), ApiError> {
     }
 }
 
-/// Validate status parameters: there are none, so any parameter is
-/// refused rather than ignored.
+/// Validate status parameters: `fill_request_id` alone (#430,
+/// REQ-API-014). Any other parameter, or a repeat, is refused rather
+/// than ignored.
 pub fn parse_status_query<'a>(
     pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<Request, ApiError> {
-    match pairs.into_iter().next() {
+    let mut fill_request_id = None;
+    for (k, v) in pairs {
+        if k != "fill_request_id" {
+            return Err(ApiError::bad_request(Detail::UnknownParameter));
+        }
+        if fill_request_id.replace(v).is_some() {
+            return Err(ApiError::bad_request(Detail::DuplicateParameter));
+        }
+    }
+    match fill_request_id {
         None => Ok(Request::Status),
-        Some(_) => Err(ApiError::bad_request(Detail::UnknownParameter)),
+        Some(id) if super::fill_ledger::valid_request_id(id) => Ok(Request::StatusFill {
+            fill_request_id: id.to_owned(),
+        }),
+        Some(_) => Err(ApiError::bad_request(Detail::InvalidRequestId)),
     }
 }
 
@@ -505,6 +530,10 @@ pub struct Broker<S: VaultView, C: Clock = SystemClock> {
     /// argument): the daemon registers the owner UI's sealed-token
     /// invalidation here, so no panic caller has to remember it.
     panic_hooks: Mutex<Vec<PanicHook>>,
+    /// What each caller-supplied fill `request_id` came to, per agent
+    /// (#430, REQ-API-014): answers `kharon_status`'s
+    /// `fill_request_id` and stops a reused id from filling twice.
+    fill_ledger: Mutex<FillLedger>,
 }
 
 /// Called with every resolved [`FillPlan`] after its values were
@@ -629,6 +658,58 @@ impl<S: VaultView, C: Clock> Drop for DispatchGuard<'_, S, C> {
     }
 }
 
+/// Holds a caller-supplied fill `request_id` open in the ledger (#430,
+/// REQ-API-014) while the fill runs. Settled by [`Broker::fill_from`]
+/// with the result; on any other way out (an API error, the handler
+/// dropped) the drop records it: `unknown` if the values had left the
+/// broker, otherwise forgotten, since nothing reached the page.
+struct LedgerHold<'b> {
+    ledger: &'b Mutex<FillLedger>,
+    clock: &'b dyn Clock,
+    agent: String,
+    id: String,
+    sent: Option<ValuesSent>,
+    open: bool,
+}
+
+/// [`LedgerHold`]'s detail for a fill that ended without a reply.
+const REPLY_LOST: &str = "reply_lost";
+
+impl LedgerHold<'_> {
+    fn settle(&mut self, result: &FillResult) {
+        let dispatched = self.sent.as_ref().is_some_and(ValuesSent::get);
+        self.ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .finish(
+                &self.agent,
+                &self.id,
+                result,
+                dispatched,
+                self.clock.now().as_secs(),
+            );
+        self.open = false;
+    }
+}
+
+impl Drop for LedgerHold<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            let sent = self.sent.as_ref().is_some_and(ValuesSent::get);
+            self.ledger
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .abandon(
+                    &self.agent,
+                    &self.id,
+                    sent,
+                    REPLY_LOST,
+                    self.clock.now().as_secs(),
+                );
+        }
+    }
+}
+
 /// Appends a context request's `aborted` outcome if the handler is
 /// dropped between `context_open` and its outcome (best effort, like
 /// `fill_aborted`).
@@ -704,6 +785,7 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
             oauth_store: None,
             connector_sessions: None,
             panic_hooks: Mutex::new(Vec::new()),
+            fill_ledger: Mutex::new(FillLedger::new()),
         }
     }
 
@@ -1267,13 +1349,23 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
         client_ip: Option<std::net::IpAddr>,
     ) -> Result<Outcome, ApiError> {
         let tool = match &req {
-            Request::Status => "kharon_status",
+            Request::Status | Request::StatusFill { .. } => "kharon_status",
             Request::List { .. } => "kharon_list",
             Request::Search { .. } => "kharon_search",
         };
         self.require_tool(agent, tool)?;
         match req {
             Request::Status => Ok(Outcome::Status(self.status(agent))),
+            Request::StatusFill { fill_request_id } => {
+                let mut body = self.status(agent);
+                body.fill = Some(
+                    self.fill_ledger
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .lookup(agent.as_str(), &fill_request_id),
+                );
+                Ok(Outcome::Status(body))
+            }
             Request::List { origin } => self.items(agent, Event::List, None, origin, &client_ip),
             Request::Search { q, origin } => {
                 self.items(agent, Event::Search, Some(q), origin, &client_ip)
@@ -1305,6 +1397,7 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                 .fill_backend
                 .as_ref()
                 .and_then(|b| b.cached_context_id(agent.as_str())),
+            fill: None,
         }
     }
 
@@ -1440,6 +1533,54 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
             FillOperation::Fill => Event::Fill,
             FillOperation::FillTotp => Event::FillTotp,
         };
+        // #430 (REQ-API-014): a caller-supplied id. A reused id whose
+        // values reached the page answers with what it came to and
+        // fills nothing; one still running is refused.
+        let mut hold = match &req.request_id {
+            None => None,
+            Some(id) => {
+                let begun = self
+                    .fill_ledger
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .begin(
+                        agent.as_str(),
+                        id,
+                        req.operation,
+                        self.grant_now().as_secs(),
+                    );
+                let refusal = match begun {
+                    Begin::Run => None,
+                    Begin::Replay(r) => Some((r, "request_id_replayed")),
+                    Begin::InUse => Some((
+                        FillResult::refused("error", "request_id_in_use"),
+                        "request_id_in_use",
+                    )),
+                };
+                if let Some((mut result, code)) = refusal {
+                    self.append(stamp(
+                        Entry::new(event)
+                            .agent_id(agent.id.clone())
+                            .item_id(req.item_id.clone())
+                            .request_id(request_id.clone())
+                            .fill_request_id(id.clone())
+                            .result(result.status)
+                            .detail_code(code),
+                        &client_ip,
+                    ))?;
+                    result.request_id = Some(id.clone());
+                    return Ok(Outcome::Fill(result));
+                }
+                Some(LedgerHold {
+                    ledger: &self.fill_ledger,
+                    clock: self.grant_clock.as_ref(),
+                    agent: agent.as_str().to_owned(),
+                    id: id.clone(),
+                    sent: None,
+                    open: true,
+                })
+            }
+        };
         // #240: every fill entry names the grant the call presented,
         // refusals included, so a denial traces from the log alone.
         // Only a minted-id shape is recorded (REQ-AUD-004). An admitted
@@ -1454,6 +1595,10 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                 .agent_id(agent.id.clone())
                 .item_id(req.item_id.clone())
                 .request_id(request_id.clone());
+            let entry = match &req.request_id {
+                Some(id) => entry.fill_request_id(id.clone()),
+                None => entry,
+            };
             let entry = match presented {
                 Some(g) => entry.grant_id(g.to_owned()),
                 None => entry,
@@ -1570,6 +1715,9 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                     grant_clock: self.grant_clock.as_ref(),
                     grant_id: grant_id.clone(),
                 };
+                if let Some(h) = hold.as_mut() {
+                    h.sent = Some(guard.plan.values_sent.clone());
+                }
                 // #118: the engine converts what remains of this
                 // deadline into the page-side relative budget at
                 // dispatch (see `FillPlan::deadline`). The plan
@@ -1710,6 +1858,10 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
         result.rung = method_rung;
         if method_detail.is_some() {
             result.detail = method_detail;
+        }
+        if let Some(h) = hold.as_mut() {
+            h.settle(&result);
+            result.request_id = Some(h.id.clone());
         }
         Ok(Outcome::Fill(result))
     }

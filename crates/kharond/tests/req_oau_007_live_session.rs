@@ -234,6 +234,7 @@ fn fill_req() -> FillRequest {
         submit: false,
         post_submit_scrub: None,
         grant_id: None,
+        request_id: None,
     }
 }
 

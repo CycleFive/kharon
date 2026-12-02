@@ -864,8 +864,9 @@ async fn req_apr_008_engine_marks_values_sent_only_with_the_fill_call() {
 
 /// REQ-APR-008 (#157 review): a send whose delivery is unknown keeps the
 /// use spent. The stub drops the socket when the fill call arrives;
-/// the fill fails, and `values_sent` is already set because the engine
-/// marks it before handing the call to the transport.
+/// the fill is `unknown` (#430), and `values_sent` is already set
+/// because the engine marks it before handing the call to the
+/// transport.
 #[tokio::test]
 async fn req_apr_008_dropped_socket_on_the_fill_call_counts_as_sent() {
     let (url, received) = cdp_stub_dropping_fill().await;
@@ -894,7 +895,10 @@ async fn req_apr_008_dropped_socket_on_the_fill_call_counts_as_sent() {
         method: kharond::cdp::MethodNote::new(),
     };
     let out = FillEngine::new(browser).fill(&plan, &ctx, false).await;
-    assert_ne!(out.status(), "filled", "{out:?}");
+    // #430 (REQ-API-014): the values left with the call, so a lost
+    // answer is `unknown`, not a failure.
+    assert_eq!(out.status(), "unknown", "{out:?}");
+    assert_eq!(out.detail(), Some("connection_lost"), "{out:?}");
     assert!(
         received
             .lock()

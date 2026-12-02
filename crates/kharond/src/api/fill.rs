@@ -100,6 +100,14 @@ pub struct FillArgs {
     #[serde(default)]
     #[schemars(length(max = MAX_GRANT_ID_LEN))]
     pub grant_id: Option<String>,
+    /// Your id for this fill (#430, REQ-API-014): 1-64 of
+    /// `[A-Za-z0-9_-]`. If the reply is lost, ask `kharon_status` with
+    /// `fill_request_id` what it came to. Reusing an id whose values
+    /// reached the page returns the recorded result (`replayed: true`)
+    /// and fills nothing.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 64), regex(pattern = r"^[A-Za-z0-9_-]+$"))]
+    pub request_id: Option<String>,
 }
 
 /// SPEC §4 `FillTotpRequest`: `FillRequest` with `fields =
@@ -128,6 +136,14 @@ pub struct FillTotpArgs {
     #[serde(default)]
     #[schemars(length(max = MAX_GRANT_ID_LEN))]
     pub grant_id: Option<String>,
+    /// Your id for this fill (#430, REQ-API-014): 1-64 of
+    /// `[A-Za-z0-9_-]`. If the reply is lost, ask `kharon_status` with
+    /// `fill_request_id` what it came to. Reusing an id whose values
+    /// reached the page returns the recorded result (`replayed: true`)
+    /// and fills nothing.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 64), regex(pattern = r"^[A-Za-z0-9_-]+$"))]
+    pub request_id: Option<String>,
 }
 
 /// SPEC §4 `target`.
@@ -224,12 +240,14 @@ pub struct FillRequest {
     /// An approved grant to fill under (issue #20): enforced by the
     /// broker's grant gate before anything is decrypted.
     pub grant_id: Option<String>,
+    /// The caller's id for this fill (#430, REQ-API-014), validated.
+    pub request_id: Option<String>,
 }
 
 /// Validate a `fill` / `fill_totp` JSON body (HTTP) or tool arguments
 /// (MCP). The single entry point for both transports.
 pub fn parse_fill(op: FillOperation, json: &[u8]) -> Result<FillRequest, ApiError> {
-    let (item_id, target, fields, submit, post_submit_scrub, grant_id) = match op {
+    let (item_id, target, fields, submit, post_submit_scrub, grant_id, request_id) = match op {
         FillOperation::Fill => {
             let a: FillArgs = from_json(json)?;
             let fields: Vec<_> = a
@@ -244,6 +262,7 @@ pub fn parse_fill(op: FillOperation, json: &[u8]) -> Result<FillRequest, ApiErro
                 a.submit,
                 a.post_submit_scrub,
                 a.grant_id,
+                a.request_id,
             )
         }
         FillOperation::FillTotp => {
@@ -266,6 +285,7 @@ pub fn parse_fill(op: FillOperation, json: &[u8]) -> Result<FillRequest, ApiErro
                 a.submit,
                 a.post_submit_scrub,
                 a.grant_id,
+                a.request_id,
             )
         }
     };
@@ -304,6 +324,12 @@ pub fn parse_fill(op: FillOperation, json: &[u8]) -> Result<FillRequest, ApiErro
     {
         return Err(ApiError::bad_request(Detail::FieldTooLong));
     }
+    if request_id
+        .as_deref()
+        .is_some_and(|id| !super::fill_ledger::valid_request_id(id))
+    {
+        return Err(ApiError::bad_request(Detail::InvalidRequestId));
+    }
     Ok(FillRequest {
         operation: op,
         item_id,
@@ -313,6 +339,7 @@ pub fn parse_fill(op: FillOperation, json: &[u8]) -> Result<FillRequest, ApiErro
         submit,
         post_submit_scrub,
         grant_id,
+        request_id,
     })
 }
 
@@ -358,7 +385,9 @@ fn validate_expected_origin(origin: &str) -> Result<String, ApiError> {
 pub struct FillResult {
     /// `filled`, `pending_approval`, `denied`, `origin_mismatch`,
     /// `target_not_owned`, `navigated`, `field_not_found`, `timeout`,
-    /// `not_found` or `error`.
+    /// `not_found`, `error`, or `unknown`: the values were sent to the
+    /// page and the connection dropped before its answer, so the fill
+    /// may have happened (#430). Check the page before retrying.
     pub status: &'static str,
     /// Kinds filled (only on `filled`).
     pub fields_filled: Vec<&'static str>,
@@ -375,6 +404,33 @@ pub struct FillResult {
     /// method was used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rung: Option<&'static str>,
+    /// The caller's `request_id`, echoed (#430, REQ-API-014).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// `true` when this is the recorded result of an earlier fill under
+    /// the same `request_id`: nothing was filled this time.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub replayed: bool,
+}
+
+impl FillResult {
+    /// A refusal with a fixed status and detail and nothing filled.
+    pub fn refused(status: &'static str, detail: &'static str) -> Self {
+        Self {
+            status,
+            fields_filled: Vec::new(),
+            grant_request_id: None,
+            detail: Some(detail),
+            rung: None,
+            request_id: None,
+            replayed: false,
+        }
+    }
+
+    /// The values left the broker and the answer was lost (#430).
+    pub fn unknown(detail: &'static str) -> Self {
+        Self::refused("unknown", detail)
+    }
 }
 
 /// What a fill came to, before it is a [`FillResult`]: the engine's
@@ -450,6 +506,8 @@ impl FillStatus {
             grant_request_id: None,
             detail: self.detail(),
             rung: None,
+            request_id: None,
+            replayed: false,
         }
     }
 }

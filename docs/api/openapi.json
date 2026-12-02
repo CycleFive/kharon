@@ -18,6 +18,20 @@
       "get": {
         "operationId": "kharon_status",
         "summary": "Lock state, the caller's grants and its cached browser context id. Does not require unlock and never connects to the browser.",
+        "parameters": [
+          {
+            "name": "fill_request_id",
+            "in": "query",
+            "required": false,
+            "description": "A request_id the caller gave a fill (#430, REQ-API-014). The body then carries fill: what that fill came to. Ask this before retrying a fill whose reply was lost.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Status",
@@ -420,6 +434,9 @@
               "null"
             ],
             "description": "The agent's cached browser context id (REQ-ARCH-005): null until kharon_context or a fill opened one, and after a reconnect or lock invalidated it. Read from the cache only; status never connects."
+          },
+          "fill": {
+            "$ref": "#/components/schemas/FillLookup"
           }
         }
       },
@@ -616,6 +633,17 @@
               "null"
             ]
           },
+          "request_id": {
+            "default": null,
+            "description": "Your id for this fill (#430, REQ-API-014): 1-64 of\n`[A-Za-z0-9_-]`. If the reply is lost, ask `kharon_status` with\n`fill_request_id` what it came to. Reusing an id whose values\nreached the page returns the recorded result (`replayed: true`)\nand fills nothing.",
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "submit": {
             "default": false,
             "description": "Submit the form after every field filled (`fill_and_submit`).\nNever dispatched on any failure or timeout.",
@@ -705,6 +733,17 @@
               "null"
             ]
           },
+          "request_id": {
+            "default": null,
+            "description": "Your id for this fill (#430, REQ-API-014): 1-64 of\n`[A-Za-z0-9_-]`. If the reply is lost, ask `kharon_status` with\n`fill_request_id` what it came to. Reusing an id whose values\nreached the page returns the recorded result (`replayed: true`)\nand fills nothing.",
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "submit": {
             "default": false,
             "description": "Submit the form after the code filled.",
@@ -729,7 +768,7 @@
           "status",
           "fields_filled"
         ],
-        "description": "SPEC §4 FillResult. Never carries a secret value: only the kinds filled (REQ-GOAL-001). A fill that ran but did not fill is still 200 with a non-filled status. A fill without a matching live grant is pending_approval and names its grant_request_id (issue #20).",
+        "description": "SPEC §4 FillResult. Never carries a secret value: only the kinds filled (REQ-GOAL-001). A fill that ran but did not fill is still 200 with a non-filled status. A fill without a matching live grant is pending_approval and names its grant_request_id (issue #20). A fill whose values were sent to the page but whose answer was lost (the browser connection dropped, or the reply timed out) is unknown: the page may have filled, so check it before retrying (#430).",
         "properties": {
           "status": {
             "type": "string",
@@ -744,7 +783,8 @@
               "not_found",
               "timeout",
               "error",
-              "rate_limited"
+              "rate_limited",
+              "unknown"
             ]
           },
           "fields_filled": {
@@ -785,7 +825,10 @@
               "method_not_ready",
               "method_stale",
               "method_field_not_requested",
-              "method_selectors"
+              "method_selectors",
+              "connection_lost",
+              "reply_timeout",
+              "request_id_in_use"
             ]
           },
           "rung": {
@@ -795,6 +838,82 @@
               "milliseconds",
               "agent_continues"
             ]
+          },
+          "request_id": {
+            "type": "string",
+            "description": "The caller's request_id, echoed (#430, REQ-API-014).",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "replayed": {
+            "type": "boolean",
+            "description": "Present and true when this is the recorded result of an earlier fill under the same request_id: nothing was filled this time (#430, REQ-API-014)."
+          }
+        }
+      },
+      "FillLookup": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "request_id",
+          "status",
+          "fields_filled"
+        ],
+        "description": "What the fill under a caller-supplied request_id came to (#430, REQ-API-014): only in GET /v1/status?fill_request_id=, the calling agent's fills only, kept for an hour in memory. Fixed strings and kinds only.",
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "status": {
+            "type": "string",
+            "description": "in_progress, unknown, not_found, or the fill's own status (as FillResult.status).",
+            "enum": [
+              "in_progress",
+              "unknown",
+              "not_found",
+              "filled",
+              "pending_approval",
+              "denied",
+              "origin_mismatch",
+              "navigated",
+              "field_not_found",
+              "target_not_owned",
+              "timeout",
+              "error",
+              "rate_limited"
+            ]
+          },
+          "detail": {
+            "type": "string",
+            "description": "The fill's fixed detail code (as FillResult.detail), or reply_lost when the fill ended after its values were sent without a reply."
+          },
+          "fields_filled": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "username",
+                "password",
+                "totp"
+              ]
+            },
+            "uniqueItems": true
+          },
+          "operation": {
+            "type": "string",
+            "enum": [
+              "kharon_fill",
+              "kharon_fill_totp"
+            ]
+          },
+          "at": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Unix seconds the record last changed."
           }
         }
       },

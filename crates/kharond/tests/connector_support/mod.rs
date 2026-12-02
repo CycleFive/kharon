@@ -66,6 +66,14 @@ pub fn cert() -> Cert {
 
 /// CDP stub: `/json/version` then a WebSocket that answers one fill.
 pub async fn cdp_stub() -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
+    cdp_stub_stalling(0).await
+}
+
+/// [`cdp_stub`] that leaves the first `stalls` fill calls
+/// (`Runtime.callFunctionOn`) unanswered, as a page whose answer is
+/// lost in a tunnel drop (#430). Later fill calls are answered.
+pub async fn cdp_stub_stalling(stalls: usize) -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
+    let stalls = Arc::new(std::sync::atomic::AtomicUsize::new(stalls));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let received = Arc::new(Mutex::new(Vec::new()));
@@ -90,6 +98,7 @@ pub async fn cdp_stub() -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
                 continue;
             }
             let rec = Arc::clone(&rec);
+            let stalls = Arc::clone(&stalls);
             tokio::spawn(async move {
                 let Ok(mut ws) = accept_async(sock).await else {
                     return;
@@ -98,6 +107,17 @@ pub async fn cdp_stub() -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
                     let msg: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                     rec.lock().unwrap().push(msg.clone());
                     let method = msg["method"].as_str().unwrap_or("");
+                    if method == "Runtime.callFunctionOn"
+                        && stalls
+                            .fetch_update(
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
+                                |n| n.checked_sub(1),
+                            )
+                            .is_ok()
+                    {
+                        continue;
+                    }
                     let result = match method {
                         "Target.createBrowserContext" => json!({ "browserContextId": "ctx-A" }),
                         "Target.getTargetInfo" => json!({ "targetInfo": {

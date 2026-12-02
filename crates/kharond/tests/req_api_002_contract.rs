@@ -1075,6 +1075,12 @@ fn req_api_002_openapi_fill_bodies_are_the_mcp_schemas() {
         FillStatus::Engine(FillOutcome::ClockSkew),
         FillStatus::Engine(FillOutcome::TotpUnsupported),
         FillStatus::Engine(FillOutcome::Error("x".into())),
+        FillStatus::Engine(FillOutcome::Unknown(
+            kharond::cdp::fill::UNKNOWN_CONNECTION_LOST,
+        )),
+        FillStatus::Engine(FillOutcome::Unknown(
+            kharond::cdp::fill::UNKNOWN_REPLY_TIMEOUT,
+        )),
     ];
     for s in &all {
         assert!(statuses.contains(s.status()), "{}", s.status());

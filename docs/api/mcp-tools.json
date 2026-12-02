@@ -6,11 +6,22 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Whether the broker is locked, the calling agent's id, its active grants, and its cached browser_context_id (null until kharon_context or a fill opened one, and after a lock or browser restart; reading status never connects). Same body as GET /v1/status.",
+    "description": "Whether the broker is locked, the calling agent's id, its active grants, and its cached browser_context_id (null until kharon_context or a fill opened one, and after a lock or browser restart; reading status never connects). With fill_request_id, also what the fill you gave that request_id came to: ask this before retrying a fill whose reply you lost. Same body as GET /v1/status.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "`kharon_status` arguments: none.",
-      "properties": {},
+      "description": "`kharon_status` arguments.",
+      "properties": {
+        "fill_request_id": {
+          "description": "The `request_id` you gave a fill (#430, REQ-API-014). The reply\nthen carries `fill`: what that fill came to (`in_progress`,\n`unknown`, `not_found`, or its result status). Your own fills\nonly, kept for an hour.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "title": "StatusArgs",
       "type": "object"
     },
@@ -115,7 +126,7 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Type the item's username and/or password into the tab cdp_target_id in your own browser context; with submit: true, submit the form once every field filled. The secret never leaves the broker: the result is a status and the kinds filled. The live origin must match the item and expected_origin. Bounded by the fill deadline (10 s). Audited. Same body as POST /v1/fill.",
+    "description": "Type the item's username and/or password into the tab cdp_target_id in your own browser context; with submit: true, submit the form once every field filled. The secret never leaves the broker: the result is a status and the kinds filled. The live origin must match the item and expected_origin. Bounded by the fill deadline (10 s). Give a request_id to make it recoverable: if the reply is lost, kharon_status with fill_request_id says what it came to, and the same request_id never fills twice. A status of unknown means the values were sent and the answer was lost: check the page before retrying. Audited. Same body as POST /v1/fill.",
     "inputSchema": {
       "$defs": {
         "FieldArgs": {
@@ -220,6 +231,17 @@
             "null"
           ]
         },
+        "request_id": {
+          "default": null,
+          "description": "Your id for this fill (#430, REQ-API-014): 1-64 of\n`[A-Za-z0-9_-]`. If the reply is lost, ask `kharon_status` with\n`fill_request_id` what it came to. Reusing an id whose values\nreached the page returns the recorded result (`replayed: true`)\nand fills nothing.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "submit": {
           "default": false,
           "description": "Submit the form after every field filled (`fill_and_submit`).\nNever dispatched on any failure or timeout.",
@@ -248,7 +270,7 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Type the item's current TOTP code into the tab cdp_target_id in your own browser context; the code is never returned. Refused while the broker clock is skewed. Audited. Same body as POST /v1/fill_totp.",
+    "description": "Type the item's current TOTP code into the tab cdp_target_id in your own browser context; the code is never returned. Refused while the broker clock is skewed. Takes a request_id as kharon_fill does. Audited. Same body as POST /v1/fill_totp.",
     "inputSchema": {
       "$defs": {
         "TargetArgs": {
@@ -351,6 +373,17 @@
           "description": "Override the deploy's post-submit scrub for this fill (#355,\nREQ-API-013). Omitted: the deploy setting. Same as `fill`.\nIgnored unless `submit` is true. The reply stays `filled`.",
           "type": [
             "boolean",
+            "null"
+          ]
+        },
+        "request_id": {
+          "default": null,
+          "description": "Your id for this fill (#430, REQ-API-014): 1-64 of\n`[A-Za-z0-9_-]`. If the reply is lost, ask `kharon_status` with\n`fill_request_id` what it came to. Reusing an id whose values\nreached the page returns the recorded result (`replayed: true`)\nand fills nothing.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "type": [
+            "string",
             "null"
           ]
         },

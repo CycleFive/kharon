@@ -13,14 +13,17 @@ use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use zeroize::Zeroizing;
 
-use crate::auth::{read_server_hello, write_client_hello};
+use crate::auth::{
+    read_server_hello, read_server_hello_v2, write_client_hello, write_client_hello_v2,
+};
 use crate::devtools::DiscoverSource;
-use crate::mux::{serve_agent, serve_agent_discovering};
+use crate::mux::{AgentCore, agent_core, agent_core_discovering, serve_agent, serve_agent_discovering};
 use crate::proxy::http_connect;
 use crate::tls::{TlsVersions, connect_pinned_stream, is_pin_mismatch};
 use crate::ws::{WsByteStream, ws_config};
 use crate::{
-    AUTH_OK, AUTH_PROTOCOL, AUTH_UNAUTHORIZED, ClientError, OuterTlsClass, WS_SUBPROTOCOL,
+    AUTH_OK, AUTH_UNAUTHORIZED, ClientError, GRACE_WINDOW, OuterTlsClass, WIRE_VERSION,
+    WIRE_VERSION_V2, WS_SUBPROTOCOL,
 };
 
 /// How the agent reaches the broker.
@@ -95,9 +98,22 @@ pub struct AuthedSession {
     stream: DynStream,
     cdp: SocketAddr,
     devtools: Option<DiscoverSource>,
+    /// The wire version the broker selected (the offer, unless the
+    /// broker is v1-only and this session is the downgrade retry).
+    wire_version: u8,
+    /// v2: the fresh session token from the server hello, to present
+    /// on the next redial. Zeroized on drop.
+    session_token: Option<Zeroizing<Vec<u8>>>,
+    /// v2: the broker resumed the parked session this hello answers.
+    resumed: bool,
 }
 
 impl AuthedSession {
+    /// The wire version the broker selected for this session.
+    pub fn wire_version(&self) -> u8 {
+        self.wire_version
+    }
+
     /// Relay until the session ends. A discovery source is read again
     /// on every CDP dial.
     pub async fn serve(self) -> Result<(), ClientError> {
@@ -122,31 +138,194 @@ pub async fn run_agent_once(params: &AgentParams) -> Result<(), ClientError> {
     connect_and_auth(params).await?.serve().await
 }
 
-/// Dial and authenticate, without relaying.
+/// Dial and authenticate, without relaying. Speaks wire v1, as it
+/// always has; [`run_agent_v2`] is the v2 entry point.
 pub async fn connect_and_auth(params: &AgentParams) -> Result<AuthedSession, ClientError> {
-    dial(params, &mut Vec::new()).await
+    match dial(params, &mut Vec::new(), &AuthMode::V1).await {
+        Ok(session) => Ok(session),
+        Err(FinishError::Client(e)) => Err(e),
+        Err(FinishError::Downgrade) => Err(ClientError::Protocol),
+    }
 }
 
 /// Walk the legs up to `AUTH_OK`, then close without opening CDP. The
-/// list ends at the first failing leg.
+/// list ends at the first failing leg. The probe speaks v1 on purpose:
+/// a v1 attach is a non-resuming attach, so a successful check replaces
+/// the agent's live or parked session exactly as it always has
+/// (REQ-ARCH-006 keeps the #281 rule for probes).
 pub async fn check_once(params: &AgentParams) -> Vec<(Leg, Result<(), ClientError>)> {
     let mut legs = Vec::new();
-    let _ = dial(params, &mut legs).await;
+    let _ = dial(params, &mut legs, &AuthMode::V1).await;
     legs
+}
+
+/// Which auth record a dial writes.
+enum AuthMode {
+    V1,
+    V2 { resume: Option<Vec<u8>> },
+}
+
+/// How a dial can fail: a client error, or the discovery that the
+/// broker is v1-only (it answered a v2 hello with a v1-shaped refusal
+/// or closed), which is the v2 caller's cue to retry as v1.
+enum FinishError {
+    Client(ClientError),
+    Downgrade,
+}
+
+impl From<ClientError> for FinishError {
+    fn from(e: ClientError) -> Self {
+        Self::Client(e)
+    }
+}
+
+/// The agent's v2 state, held across redials by the caller (the
+/// connector binary's reconnect loop). The session core and the
+/// current session token live here, not in any one dial.
+pub struct AgentV2State {
+    /// The version to offer next: v2 until a v1-only broker is met,
+    /// then v1 for the life of the process.
+    version: u8,
+    core: Option<AgentCore>,
+    token: Option<Zeroizing<Vec<u8>>>,
+    parked_since: Option<std::time::Instant>,
+}
+
+impl Default for AgentV2State {
+    fn default() -> Self {
+        Self {
+            version: WIRE_VERSION_V2,
+            core: None,
+            token: None,
+            parked_since: None,
+        }
+    }
+}
+
+impl AgentV2State {
+    /// The wire version the next dial will offer.
+    pub fn offered_version(&self) -> u8 {
+        self.version
+    }
+
+    /// Whether a session core is parked, waiting out its grace window.
+    pub fn has_parked_core(&self) -> bool {
+        self.core.is_some() && self.parked_since.is_some()
+    }
+}
+
+/// Dial, authenticate (offering v2, resuming when state allows) and
+/// serve until the transport ends — the v2 counterpart of
+/// [`run_agent_once`], driven by a persistent [`AgentV2State`].
+///
+/// A transport drop is not the session's end: the core parks, this
+/// returns [`ClientError::Disconnected`], and the caller's next call
+/// presents the session token and resumes — unless the agent-side
+/// grace window ([`GRACE_WINDOW`] from the drop) has already run out,
+/// in which case the core and token are discarded first and the dial
+/// starts a fresh session. A v1-only broker downgrades the state to
+/// v1 permanently; the downgrade loses resumability only (the pin and
+/// the credential check are version-independent). `on_auth` runs once
+/// per successful authentication.
+pub async fn run_agent_v2(
+    params: &AgentParams,
+    state: &mut AgentV2State,
+    on_auth: &mut dyn FnMut(),
+) -> Result<(), ClientError> {
+    if state.version == WIRE_VERSION {
+        let session = connect_and_auth(params).await?;
+        on_auth();
+        return session.serve().await;
+    }
+    // Agent-side grace: a core parked longer than the window is dead
+    // weight — the broker has torn its side down by now.
+    if let (Some(core), Some(since)) = (&state.core, state.parked_since)
+        && since.elapsed() > GRACE_WINDOW
+    {
+        core.shutdown();
+        state.core = None;
+        state.token = None;
+        state.parked_since = None;
+    }
+    let resume = match (&state.core, &state.token) {
+        (Some(_), Some(token)) => Some(token.as_slice().to_vec()),
+        _ => None,
+    };
+    let session = match dial(
+        params,
+        &mut Vec::new(),
+        &AuthMode::V2 { resume },
+    )
+    .await
+    {
+        Ok(session) => session,
+        Err(FinishError::Downgrade) => {
+            // v1-only broker: fresh v1 session, resumability gone.
+            state.version = WIRE_VERSION;
+            if let Some(core) = state.core.take() {
+                core.shutdown();
+            }
+            state.token = None;
+            state.parked_since = None;
+            let session = connect_and_auth(params).await?;
+            on_auth();
+            return session.serve().await;
+        }
+        Err(FinishError::Client(e)) => return Err(e),
+    };
+    on_auth();
+    let AuthedSession {
+        stream,
+        session_token,
+        resumed,
+        ..
+    } = session;
+    state.token = session_token;
+    let keep = resumed
+        && state
+            .core
+            .as_ref()
+            .is_some_and(|core| !core.is_dead());
+    if !keep {
+        if let Some(old) = state.core.take() {
+            old.shutdown();
+        }
+        let core = match &params.devtools {
+            Some(source) => agent_core_discovering(source.clone()),
+            None => agent_core(params.cdp)?,
+        };
+        state.core = Some(core);
+    }
+    let core = state.core.as_ref().expect("core just ensured").clone();
+    state.parked_since = None;
+    core.attach(stream).await;
+    core.detached_or_dead().await;
+    if core.is_dead() {
+        state.core = None;
+        state.token = None;
+        state.parked_since = None;
+    } else {
+        state.parked_since = Some(std::time::Instant::now());
+    }
+    Err(ClientError::Disconnected)
 }
 
 fn note(legs: &mut Legs, leg: Leg, r: Result<(), ClientError>) {
     legs.push((leg, r));
 }
 
-async fn dial(params: &AgentParams, legs: &mut Legs) -> Result<AuthedSession, ClientError> {
+async fn dial(
+    params: &AgentParams,
+    legs: &mut Legs,
+    mode: &AuthMode,
+) -> Result<AuthedSession, FinishError> {
     if params.devtools.is_none() && (!params.cdp.ip().is_loopback() || params.cdp.port() == 0) {
-        return Err(ClientError::CdpNotLoopback);
+        return Err(ClientError::CdpNotLoopback.into());
     }
     match &params.transport {
         Transport::Tls { broker, host } => {
             let tcp = tcp_leg(params, legs, Target::Addr(*broker, host.as_deref())).await?;
-            finish(params, tcp, TlsVersions::Default, legs).await
+            finish(params, tcp, TlsVersions::Default, legs, mode).await
         }
         Transport::Ws {
             host,
@@ -158,10 +337,10 @@ async fn dial(params: &AgentParams, legs: &mut Legs) -> Result<AuthedSession, Cl
             if *outer_tls {
                 let outer = outer_tls_leg(params, host, tcp, legs).await?;
                 let ws = upgrade_leg(host, *port, path, true, outer, legs).await?;
-                finish(params, ws, TlsVersions::Tls13Only, legs).await
+                finish(params, ws, TlsVersions::Tls13Only, legs, mode).await
             } else {
                 let ws = upgrade_leg(host, *port, path, false, tcp, legs).await?;
-                finish(params, ws, TlsVersions::Tls13Only, legs).await
+                finish(params, ws, TlsVersions::Tls13Only, legs, mode).await
             }
         }
     }
@@ -404,7 +583,8 @@ async fn finish<S>(
     stream: S,
     versions: TlsVersions,
     legs: &mut Legs,
-) -> Result<AuthedSession, ClientError>
+    mode: &AuthMode,
+) -> Result<AuthedSession, FinishError>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -420,46 +600,110 @@ where
         }
         Ok(Err(e)) if is_pin_mismatch(&e) => {
             note(legs, Leg::InnerTls, Err(ClientError::BadCert));
-            return Err(ClientError::BadCert);
+            return Err(ClientError::BadCert.into());
         }
         _ => {
             note(legs, Leg::InnerTls, Err(ClientError::InnerTls));
-            return Err(ClientError::InnerTls);
+            return Err(ClientError::InnerTls.into());
         }
     };
-    let result = auth(params, &mut tls).await;
-    note(legs, Leg::Auth, result);
-    result?;
+    let result = auth(params, &mut tls, mode).await;
+    note(
+        legs,
+        Leg::Auth,
+        result.as_ref().map(|_| ()).map_err(|e| match e {
+            FinishError::Client(e) => *e,
+            FinishError::Downgrade => ClientError::Protocol,
+        }),
+    );
+    let info = result?;
     Ok(AuthedSession {
         stream: Box::new(tls),
         cdp: params.cdp,
         devtools: params.devtools.clone(),
+        wire_version: info.wire_version,
+        session_token: info.session_token,
+        resumed: info.resumed,
     })
 }
 
-async fn auth<S>(params: &AgentParams, tls: &mut S) -> Result<(), ClientError>
+/// What a successful auth established beyond `AUTH_OK`.
+struct AuthInfo {
+    wire_version: u8,
+    session_token: Option<Zeroizing<Vec<u8>>>,
+    resumed: bool,
+}
+
+async fn auth<S>(params: &AgentParams, tls: &mut S, mode: &AuthMode) -> Result<AuthInfo, FinishError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let exchange = async {
-        write_client_hello(tls, &params.agent_id, params.token.as_str())
-            .await
-            .map_err(|_| ClientError::Protocol)?;
-        match read_server_hello(tls).await {
-            Ok(status) => Ok(status),
-            Err(_) => Err(ClientError::Protocol),
+    match mode {
+        AuthMode::V1 => {
+            let exchange = async {
+                write_client_hello(tls, &params.agent_id, params.token.as_str())
+                    .await
+                    .map_err(|_| ClientError::Protocol)?;
+                match read_server_hello(tls).await {
+                    Ok(status) => Ok(status),
+                    Err(_) => Err(ClientError::Protocol),
+                }
+            };
+            let status = match tokio::time::timeout(LEG_TIMEOUT, exchange).await {
+                Ok(Ok(status)) => status,
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => return Err(ClientError::Protocol.into()),
+            };
+            match status {
+                AUTH_OK => Ok(AuthInfo {
+                    wire_version: WIRE_VERSION,
+                    session_token: None,
+                    resumed: false,
+                }),
+                AUTH_UNAUTHORIZED => Err(ClientError::Unauthorized.into()),
+                _ => Err(ClientError::Protocol.into()),
+            }
         }
-    };
-    let status = match tokio::time::timeout(LEG_TIMEOUT, exchange).await {
-        Ok(Ok(status)) => status,
-        Ok(Err(e)) => return Err(e),
-        Err(_) => return Err(ClientError::Protocol),
-    };
-    match status {
-        AUTH_OK => Ok(()),
-        AUTH_UNAUTHORIZED => Err(ClientError::Unauthorized),
-        AUTH_PROTOCOL => Err(ClientError::Protocol),
-        _ => Err(ClientError::Protocol),
+        AuthMode::V2 { resume } => {
+            let exchange = async {
+                write_client_hello_v2(
+                    tls,
+                    &params.agent_id,
+                    params.token.as_str(),
+                    resume.as_deref(),
+                )
+                .await
+                .map_err(|_| ClientError::Protocol)?;
+                read_server_hello_v2(tls)
+                    .await
+                    .map_err(|e| match e {
+                        // The peer closed without a hello: how a
+                        // v1-only broker that predates the refusal
+                        // hello answers an offer it cannot parse.
+                        crate::auth::AuthError::Eof => ClientError::Disconnected,
+                        crate::auth::AuthError::Protocol => ClientError::Protocol,
+                    })
+            };
+            let hello = match tokio::time::timeout(LEG_TIMEOUT, exchange).await {
+                Ok(Ok(hello)) => hello,
+                Ok(Err(ClientError::Disconnected)) => return Err(FinishError::Downgrade),
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => return Err(ClientError::Protocol.into()),
+            };
+            if hello.peer_version == WIRE_VERSION {
+                // A v1-shaped answer to a v2 offer: a v1-only broker.
+                return Err(FinishError::Downgrade);
+            }
+            match hello.status {
+                AUTH_OK => Ok(AuthInfo {
+                    wire_version: WIRE_VERSION_V2,
+                    session_token: hello.session_token.map(Zeroizing::new),
+                    resumed: hello.resumed,
+                }),
+                AUTH_UNAUTHORIZED => Err(ClientError::Unauthorized.into()),
+                _ => Err(ClientError::Protocol.into()),
+            }
+        }
     }
 }
 

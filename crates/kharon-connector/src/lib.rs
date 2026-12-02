@@ -84,7 +84,8 @@ pub use auth::{
     write_server_hello, write_server_hello_v2,
 };
 pub use client::{
-    AgentParams, AuthedSession, Leg, Transport, check_once, connect_and_auth, run_agent_once,
+    AgentParams, AgentV2State, AuthedSession, Leg, Transport, check_once, connect_and_auth,
+    run_agent_once, run_agent_v2,
 };
 pub use devtools::{
     DevToolsEndpoint, DiscoverError, DiscoverSource, default_hermes_home, hermes_ephemeral_root,

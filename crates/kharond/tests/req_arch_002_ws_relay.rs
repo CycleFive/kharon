@@ -646,7 +646,7 @@ async fn relay_flipping_a_ciphertext_byte_drops_the_session() {
 }
 
 /// 25 s real time: with the paused clock, auto-advance would fire the 5 s
-/// hello deadline or the 90 s idle timeout before the in-process IO.
+/// hello deadline or the 20 s idle timeout before the in-process IO.
 /// Ignored in the default run; CI runs it in the `rust` job (#220).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "25 s real time: CI runs it in the rust job, locally use --ignored"]
@@ -675,7 +675,8 @@ async fn idle_session_keeps_messages_flowing() {
         !in_window.is_empty(),
         "no message crossed the relay in 25 s"
     );
-    // No silent gap longer than the 20 s ping interval (plus a margin).
+    // No silent gap longer than the old 20 s ping interval (plus a
+    // margin); since #430 the mux pings every 5 s.
     let mut prev = t0;
     for t in in_window.iter().copied().chain([end]) {
         assert!(

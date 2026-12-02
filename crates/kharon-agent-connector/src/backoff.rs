@@ -44,6 +44,21 @@ impl Backoff {
     }
 }
 
+/// A session that stayed up at least this long was healthy: its drop is
+/// the edge or the path, not a broker refusing us, so the reconnect is
+/// near-immediate (#430).
+pub const HEALTHY_SESSION: Duration = Duration::from_secs(60);
+/// Upper bound of the jitter before reconnecting after a healthy session.
+const QUICK_REJOIN_MAX: Duration = Duration::from_millis(250);
+
+/// The wait before reconnecting after a healthy session: uniform in
+/// `0..=250 ms`. Jittered so many agents dropped by one edge restart do
+/// not land on the broker in the same instant, but never seconds.
+pub fn quick_rejoin(rng: &mut impl Rng) -> Duration {
+    let ms = u64::try_from(QUICK_REJOIN_MAX.as_millis()).unwrap_or(u64::MAX);
+    Duration::from_millis(rng.gen_range(0..=ms))
+}
+
 /// The leg a failure belongs to, as it appears in log lines.
 pub fn leg_name(err: &ClientError) -> &'static str {
     match err {
@@ -171,6 +186,15 @@ mod tests {
         assert!(saw_below_half, "no jitter observed");
         b.reset();
         assert_eq!(b.delay(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn quick_rejoin_is_jittered_under_250ms() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let waits: Vec<Duration> = (0..200).map(|_| quick_rejoin(&mut rng)).collect();
+        assert!(waits.iter().all(|w| *w <= Duration::from_millis(250)));
+        assert!(waits.iter().any(|w| *w < Duration::from_millis(100)));
+        assert!(waits.iter().any(|w| *w > Duration::from_millis(150)));
     }
 
     #[test]

@@ -73,6 +73,65 @@ impl AsyncWrite for MuxIo {
     }
 }
 
+/// Why a transport ended (#430). Reasons only: no peer data, no counts
+/// of anything but time. The first cause wins; the teardown that follows
+/// does not overwrite it. On v2 each attach starts with no reason: the
+/// reason is that of the latest transport, which a parked core keeps
+/// until its next attach or its teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// No frame arrived for [`crate::IDLE_TIMEOUT`]: the path went quiet
+    /// without a close or a reset (an edge stall, a dead NAT mapping).
+    IdleTimeout,
+    /// Reading failed: a reset, or a TLS or WebSocket error.
+    ReadError,
+    /// Writing failed.
+    WriteError,
+    /// The peer, or an edge in front of it, closed the connection
+    /// cleanly. On the agent this includes the broker ending the session
+    /// because a newer one replaced it: the wire carries no reason, and
+    /// the broker's detach line names it.
+    Closed,
+    /// The peer sent a frame the wire version does not allow.
+    ProtocolError,
+    /// A local stream could not take its bytes (its pump had ended).
+    StreamError,
+    /// This side ended the session ([`BrokerSession::shutdown`],
+    /// [`AgentCore::shutdown`]) or detached the transport.
+    Shutdown,
+}
+
+impl SessionEnd {
+    /// The fixed log word.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IdleTimeout => "idle timeout",
+            Self::ReadError => "read error",
+            Self::WriteError => "write error",
+            Self::Closed => "closed by peer",
+            Self::ProtocolError => "protocol error",
+            Self::StreamError => "stream error",
+            Self::Shutdown => "shutdown",
+        }
+    }
+
+    fn of_read(e: FrameError) -> Self {
+        match e {
+            FrameError::Idle => Self::IdleTimeout,
+            FrameError::Eof => Self::Closed,
+            FrameError::Io => Self::ReadError,
+            FrameError::Write => Self::WriteError,
+            FrameError::Protocol => Self::ProtocolError,
+        }
+    }
+}
+
+impl std::fmt::Display for SessionEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum OpenError {
     /// The connection is gone.
@@ -340,7 +399,14 @@ impl AgentCore {
 
     /// End the core: every stream fails, loopback connections drop.
     pub fn shutdown(&self) {
+        self.inner.record_end(SessionEnd::Shutdown);
         self.inner.fail_all();
+    }
+
+    /// Why the latest transport ended, once it has (#430). A new
+    /// attach clears it.
+    pub fn end_reason(&self) -> Option<SessionEnd> {
+        self.inner.end_reason()
     }
 
     /// Detach the current transport without ending the core: the
@@ -546,10 +612,18 @@ impl BrokerSession {
     /// End the session. In-flight streams fail; a parked v2 core is
     /// torn down (this is the grace-expiry and eviction path).
     pub fn shutdown(&self) {
+        self.inner.record_end(SessionEnd::Shutdown);
         self.inner.fail_all();
         if let Some(task) = self.task.lock().unwrap_or_else(|p| p.into_inner()).take() {
             task.abort();
         }
+    }
+
+    /// Why the session's latest transport ended, once it has (#430).
+    /// On v2 a new attach clears it; a parked core keeps the reason
+    /// its transport dropped until it resumes or is torn down.
+    pub fn end_reason(&self) -> Option<SessionEnd> {
+        self.inner.end_reason()
     }
 
     /// Resolves when the session ends for good. A v2 transport detach
@@ -567,9 +641,13 @@ impl BrokerSession {
     }
 }
 
-/// Run the agent half until the connection ends. `cdp` must be loopback;
-/// every [`FRAME_OPEN`] dials that address and no other.
-pub async fn serve_agent<S>(stream: S, cdp: std::net::SocketAddr) -> Result<(), crate::ClientError>
+/// Run the agent half until the connection ends, and say why it ended
+/// (#430). `cdp` must be loopback; every [`FRAME_OPEN`] dials that
+/// address and no other.
+pub async fn serve_agent<S>(
+    stream: S,
+    cdp: std::net::SocketAddr,
+) -> Result<SessionEnd, crate::ClientError>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -582,14 +660,14 @@ where
 pub(crate) async fn serve_agent_discovering<S>(
     stream: S,
     source: crate::DiscoverSource,
-) -> Result<(), crate::ClientError>
+) -> Result<SessionEnd, crate::ClientError>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     serve_cdp(stream, CdpTarget::Discover(source)).await
 }
 
-async fn serve_cdp<S>(stream: S, cdp: CdpTarget) -> Result<(), crate::ClientError>
+async fn serve_cdp<S>(stream: S, cdp: CdpTarget) -> Result<SessionEnd, crate::ClientError>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -600,8 +678,9 @@ where
     }
     let (inner, task) = start(stream, Role::Agent { cdp }, WIRE_VERSION);
     let _ = task.await;
+    inner.record_end(SessionEnd::Shutdown);
     inner.fail_all();
-    Ok(())
+    Ok(inner.end_reason().unwrap_or(SessionEnd::Shutdown))
 }
 
 /// Broker half. The returned session can [`BrokerSession::open_stream`]
@@ -674,6 +753,9 @@ struct Inner {
     /// task) can own a handle. Weak on purpose: a strong self-reference
     /// would cycle forever and leak every session's `Inner`.
     arc: Mutex<Option<Weak<Inner>>>,
+    /// Why the latest transport ended (#430): the first reason wins,
+    /// and each attach clears it.
+    end: Mutex<Option<SessionEnd>>,
 }
 
 impl Inner {
@@ -749,6 +831,29 @@ impl Inner {
         self.subscribe().changed().await;
     }
 
+    /// Record why the connection ended unless a reason is already
+    /// recorded (the first cause wins).
+    fn record_end(&self, reason: SessionEnd) {
+        let mut end = self.end.lock().unwrap_or_else(|p| p.into_inner());
+        if end.is_none() {
+            *end = Some(reason);
+        }
+    }
+
+    /// [`Self::record_end`] for the transport of attach `epoch` only:
+    /// a superseded transport's late reason never lands on a newer
+    /// attach.
+    fn record_end_at(&self, epoch: u64, reason: SessionEnd) {
+        let mut end = self.end.lock().unwrap_or_else(|p| p.into_inner());
+        if self.epoch.load(Ordering::SeqCst) == epoch && end.is_none() {
+            *end = Some(reason);
+        }
+    }
+
+    fn end_reason(&self) -> Option<SessionEnd> {
+        *self.end.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn fail_all(&self) {
         if self
             .dead_flag
@@ -804,7 +909,14 @@ impl Inner {
             return Err(stream);
         }
         self.detach_transport();
-        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let epoch = {
+            // Under the reason's lock, so a superseded transport's
+            // `record_end_at` sees either the old epoch with the old
+            // reason slot, or the new epoch (#430).
+            let mut end = self.end.lock().unwrap_or_else(|p| p.into_inner());
+            *end = None;
+            self.epoch.fetch_add(1, Ordering::SeqCst) + 1
+        };
         let (out_tx, out_rx) = mpsc::channel(OUTBOX_QUEUE);
         // The new sender and (on v2) its replay gate are installed
         // together, under the outbox's one lock: until
@@ -1336,6 +1448,7 @@ fn make_inner_v(role: Role, version: u8) -> Arc<Inner> {
         credit_tx,
         credit_rx,
         arc: Mutex::new(Some(weak.clone())),
+        end: Mutex::new(None),
     })
 }
 
@@ -1377,14 +1490,17 @@ async fn drive_transport<R, W>(
     let read = read_loop(read_inner, &mut reader);
     tokio::pin!(write);
     tokio::pin!(read);
-    tokio::select! {
-        _ = &mut write => {}
-        _ = &mut read => {}
-    }
+    let reason = tokio::select! {
+        r = &mut write => r,
+        r = &mut read => r,
+    };
+    inner.record_end_at(epoch, reason);
     inner.on_transport_end(epoch);
 }
 
-async fn write_loop<W>(writer: &mut W, mut rx: mpsc::Receiver<Frame>, version: u8)
+/// Returns why it stopped: a failed write, or the outbox closed under
+/// it (this side detached or shut down).
+async fn write_loop<W>(writer: &mut W, mut rx: mpsc::Receiver<Frame>, version: u8) -> SessionEnd
 where
     W: AsyncWrite + Unpin,
 {
@@ -1397,12 +1513,14 @@ where
             write_frame(writer, &frame).await
         };
         if written.is_err() {
-            break;
+            return SessionEnd::WriteError;
         }
     }
+    SessionEnd::Shutdown
 }
 
-async fn read_loop<R>(inner: Arc<Inner>, reader: &mut R)
+/// Returns why it stopped (#430).
+async fn read_loop<R>(inner: Arc<Inner>, reader: &mut R) -> SessionEnd
 where
     R: AsyncRead + Unpin,
 {
@@ -1414,10 +1532,12 @@ where
         };
         let frame = match frame {
             Ok(frame) => frame,
-            Err(_) => break,
+            Err(e) => return SessionEnd::of_read(e),
         };
-        if handle_frame(&inner, frame).await.is_err() {
-            break;
+        match handle_frame(&inner, frame).await {
+            Ok(()) => {}
+            Err(FrameError::Protocol) => return SessionEnd::ProtocolError,
+            Err(_) => return SessionEnd::StreamError,
         }
     }
 }

@@ -175,6 +175,8 @@ async fn req_aud_150_attach_and_detach_logged_once() {
         )),
         "{line}"
     );
+    // #430: the owner's disconnect ends it on the broker's side.
+    assert!(line.ends_with(" end=shutdown"), "{line}");
     assert!(!line.contains(&rig.token));
 }
 

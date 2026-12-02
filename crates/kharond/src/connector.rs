@@ -38,8 +38,9 @@ use std::time::Duration;
 
 use kharon_connector::{
     AUTH_OK, AUTH_PROTOCOL, AUTH_UNAUTHORIZED, AnyClientHello, BrokerSession, GRACE_WINDOW, MuxIo,
-    SESSION_TOKEN_BYTES, WIRE_VERSION_V2, WS_PREAUTH_SLOTS, read_client_hello_any_reporting,
-    spawn_broker, spawn_broker_v2, write_server_hello, write_server_hello_v2,
+    SESSION_TOKEN_BYTES, SessionEnd, WIRE_VERSION_V2, WS_PREAUTH_SLOTS,
+    read_client_hello_any_reporting, spawn_broker, spawn_broker_v2, write_server_hello,
+    write_server_hello_v2,
 };
 pub use kharon_connector::{
     AgentParams, ClientError, connect_pinned, pin_of_der, run_agent_once, server_config_from_pem,
@@ -82,6 +83,12 @@ pub enum ConnectorEvent {
         peer: SocketAddr,
         secs: u64,
         replaced: bool,
+        /// Why it ended (#430): `replaced`, `credential_expired`,
+        /// `broker_stopping`, `grace_expired after <why>` (a v2 session
+        /// parked by a drop and never resumed), or the mux's own reason
+        /// (`idle timeout`, `read error`, `closed by peer`, ...). A
+        /// fixed word, never peer data.
+        end: &'static str,
     },
     /// The tunnel credential was refused. The claimed agent id is not
     /// reported: it is unauthenticated input.
@@ -110,10 +117,11 @@ impl fmt::Display for ConnectorEvent {
                 peer,
                 secs,
                 replaced,
+                end,
             } => {
                 write!(
                     f,
-                    "agent connector detached: agent={agent_id} transport={transport} peer={peer} after={secs}s"
+                    "agent connector detached: agent={agent_id} transport={transport} peer={peer} after={secs}s end={end}"
                 )?;
                 if *replaced {
                     f.write_str(" (replaced by a new session)")?;
@@ -1423,19 +1431,56 @@ async fn authenticate_and_serve<S>(
             None => std::future::pending::<()>().await,
         }
     };
-    tokio::select! {
-        () = session.closed() => {}
-        () = stopped(&mut stop) => session.shutdown(),
-        () = expiry => session.shutdown(),
-    }
+    let local = tokio::select! {
+        () = session.closed() => None,
+        () = stopped(&mut stop) => {
+            session.shutdown();
+            Some("broker_stopping")
+        }
+        () = expiry => {
+            session.shutdown();
+            Some("credential_expired")
+        }
+    };
     hub.remove_if(&agent_id, id);
+    let replaced = replaced.load(Ordering::SeqCst);
+    let end = end_word(replaced, local, &session);
     hub.report(ConnectorEvent::Detached {
         agent_id,
         transport,
         peer,
         secs: since.elapsed().as_secs(),
-        replaced: replaced.load(Ordering::SeqCst),
+        replaced,
+        end,
     });
+}
+
+/// The detach line's `end=` word (#430): an edge stall (idle timeout)
+/// reads differently from a clean close, a replacement or a teardown
+/// this side chose. A fixed word, never peer data.
+fn end_word(replaced: bool, local: Option<&'static str>, session: &BrokerSession) -> &'static str {
+    match (replaced, local) {
+        (true, _) => "replaced",
+        (false, Some(why)) => why,
+        (false, None) => session
+            .end_reason()
+            .map_or("closed by peer", SessionEnd::as_str),
+    }
+}
+
+/// The `end=` word for a v2 session torn down at grace expiry (#430):
+/// it names why the parked transport had dropped, which is what an
+/// operator chasing drops needs.
+fn grace_expired_word(dropped: Option<SessionEnd>) -> &'static str {
+    match dropped {
+        Some(SessionEnd::IdleTimeout) => "grace_expired after idle timeout",
+        Some(SessionEnd::ReadError) => "grace_expired after read error",
+        Some(SessionEnd::WriteError) => "grace_expired after write error",
+        Some(SessionEnd::Closed) => "grace_expired after closed by peer",
+        Some(SessionEnd::ProtocolError) => "grace_expired after protocol error",
+        Some(SessionEnd::StreamError) => "grace_expired after stream error",
+        Some(SessionEnd::Shutdown) | None => "grace_expired",
+    }
 }
 
 /// Serve one v2 attach (REQ-ARCH-006). A resume reattaches this
@@ -1535,6 +1580,8 @@ async fn serve_v2<S>(
     };
     tokio::pin!(expiry);
     let mut parked_deadline: Option<Instant> = None;
+    // Why this side tore the session down, when it did (#430).
+    let mut local: Option<&'static str> = None;
     let teardown = loop {
         // The state subscription is taken BEFORE the state is
         // evaluated (REQ-ARCH-006, Nyx review on PR #432): a detach
@@ -1595,10 +1642,12 @@ async fn serve_v2<S>(
         tokio::select! {
             () = session.closed() => break true,
             () = stopped(&mut stop) => {
+                local = Some("broker_stopping");
                 session.shutdown();
                 break true;
             }
             () = &mut expiry => {
+                local = Some("credential_expired");
                 session.shutdown();
                 break true;
             }
@@ -1622,6 +1671,7 @@ async fn serve_v2<S>(
                 // Grace expired: today's teardown, verbatim, against
                 // the parked state. Unacknowledged bytes are discarded
                 // with the core, never delivered late.
+                local = Some(grace_expired_word(session.end_reason()));
                 session.shutdown();
                 break true;
             }
@@ -1633,12 +1683,15 @@ async fn serve_v2<S>(
     // before `remove_if` takes the entry out.
     let current_transport = hub.transport_of(&agent_id, id).unwrap_or(transport);
     if teardown && hub.remove_if(&agent_id, id) {
+        let replaced = replaced.load(Ordering::SeqCst);
+        let end = end_word(replaced, local, &session);
         hub.report(ConnectorEvent::Detached {
             agent_id,
             transport: current_transport,
             peer,
             secs: since.elapsed().as_secs(),
-            replaced: replaced.load(Ordering::SeqCst),
+            replaced,
+            end,
         });
     }
 }

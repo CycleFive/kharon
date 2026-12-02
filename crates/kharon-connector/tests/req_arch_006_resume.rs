@@ -125,7 +125,10 @@ async fn req_arch_006_drop_mid_stream_resumes_byte_exact_both_directions() {
 
     pair.drop_transport().await;
     assert!(!pair.broker.transport_up());
-    assert!(!pair.broker.is_dead(), "a drop parks the core, not kills it");
+    assert!(
+        !pair.broker.is_dead(),
+        "a drop parks the core, not kills it"
+    );
 
     // Written while parked: retained in the replay buffer, delivered
     // on resume, exactly once.
@@ -230,9 +233,11 @@ async fn v1_only_broker() -> (
     use rcgen::generate_simple_self_signed;
     let certified = generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let pin = kharon_connector::pin_of_der(certified.cert.der());
-    let config =
-        server_config_from_pem(certified.cert.pem().as_bytes(), certified.key_pair.serialize_pem().as_bytes())
-            .unwrap();
+    let config = server_config_from_pem(
+        certified.cert.pem().as_bytes(),
+        certified.key_pair.serialize_pem().as_bytes(),
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let sessions = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -273,10 +278,7 @@ async fn req_arch_006_v2_agent_downgrades_against_a_v1_only_broker() {
     let cdp = echo_server().await;
     let (broker, pin, sessions) = v1_only_broker().await;
     let params = AgentParams {
-        transport: Transport::Tls {
-            broker,
-            host: None,
-        },
+        transport: Transport::Tls { broker, host: None },
         server_name: "127.0.0.1".into(),
         pin,
         agent_id: "assistant".into(),

@@ -33,7 +33,10 @@ pub enum Frame {
     },
     /// v2 ACK (REQ-ARCH-006): the sender of this frame has received the
     /// stream's bytes contiguously up to `upto` (exclusive).
-    Ack { id: u32, upto: u64 },
+    Ack {
+        id: u32,
+        upto: u64,
+    },
     Close {
         id: u32,
         reason: u8,
@@ -83,7 +86,11 @@ pub fn encode_frame(frame: &Frame) -> Option<Vec<u8>> {
 /// A v1 [`Frame::Data`] has no offset and is refused here.
 pub fn encode_frame_v2(frame: &Frame) -> Option<Vec<u8>> {
     match frame {
-        Frame::Data2 { id, offset, payload } => {
+        Frame::Data2 {
+            id,
+            offset,
+            payload,
+        } => {
             if payload.len() > MAX_PAYLOAD {
                 return None;
             }
@@ -150,7 +157,11 @@ pub(crate) fn parse_frame_v2(
     match typ {
         FRAME_DATA if id != 0 && payload.len() <= MAX_PAYLOAD => {
             let offset = offset.ok_or(FrameError::Protocol)?;
-            Ok(Frame::Data2 { id, offset, payload })
+            Ok(Frame::Data2 {
+                id,
+                offset,
+                payload,
+            })
         }
         FRAME_ACK if id != 0 && payload.len() == 8 => Ok(Frame::Ack {
             id,

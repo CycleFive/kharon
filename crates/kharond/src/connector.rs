@@ -41,11 +41,11 @@ use kharon_connector::{
     SESSION_TOKEN_BYTES, WIRE_VERSION_V2, WS_PREAUTH_SLOTS, read_client_hello_any, spawn_broker,
     spawn_broker_v2, write_server_hello, write_server_hello_v2,
 };
-use rand::RngCore;
-use sha2::{Digest, Sha256};
 pub use kharon_connector::{
     AgentParams, ClientError, connect_pinned, pin_of_der, run_agent_once, server_config_from_pem,
 };
+use rand::RngCore;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
@@ -945,12 +945,7 @@ where
     rand::thread_rng().fill_bytes(&mut issued);
     let presented = hello.resume().map(sha256_hex);
     let resumed = presented.as_ref().is_some_and(|ph| {
-        hub.resume_check(
-            hello.agent_id(),
-            ph,
-            expires_at,
-            token_hash.as_deref(),
-        )
+        hub.resume_check(hello.agent_id(), ph, expires_at, token_hash.as_deref())
     });
     if write_server_hello_v2(tls, AUTH_OK, Some(&issued), resumed)
         .await
@@ -1011,9 +1006,14 @@ where
         drop(permit);
         return match verdict {
             Ok((expires_at, token_hash)) => {
-                let (resume_presented, issued_token) =
-                    write_ok(&mut tls, hub, &hello, Some(expires_at), Some(token_hash.clone()))
-                        .await?;
+                let (resume_presented, issued_token) = write_ok(
+                    &mut tls,
+                    hub,
+                    &hello,
+                    Some(expires_at),
+                    Some(token_hash.clone()),
+                )
+                .await?;
                 Some(Authed {
                     tls,
                     agent_id: hello.agent_id().to_owned(),
@@ -1066,8 +1066,7 @@ where
     .await;
     drop(permit);
     if matches!(authed, Ok(Ok(()))) {
-        let (resume_presented, issued_token) =
-            write_ok(&mut tls, hub, &hello, None, None).await?;
+        let (resume_presented, issued_token) = write_ok(&mut tls, hub, &hello, None, None).await?;
         Some(Authed {
             tls,
             agent_id: hello.agent_id().to_owned(),
@@ -2089,9 +2088,12 @@ mod tests {
         );
         let (secret, hash) = generate_tunnel_with(&argon, "assistant");
         let plain = secret.expose_secret().clone();
-        let store =
-            TokenStore::with_floor_and_prefix([("assistant", hash.as_str())], &floor, TUNNEL_PREFIX)
-                .unwrap();
+        let store = TokenStore::with_floor_and_prefix(
+            [("assistant", hash.as_str())],
+            &floor,
+            TUNNEL_PREFIX,
+        )
+        .unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
         let hub = Arc::new(Hub::with_events(
@@ -2187,7 +2189,10 @@ mod tests {
         let core = agent_core(cdp).unwrap();
         core.attach(tls).await;
         wait_until("hub connected", || rig.hub.is_connected("assistant")).await;
-        (core, hello.session_token.expect("v2 issues a session token"))
+        (
+            core,
+            hello.session_token.expect("v2 issues a session token"),
+        )
     }
 
     #[tokio::test(start_paused = true)]

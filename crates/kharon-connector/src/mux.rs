@@ -333,12 +333,7 @@ impl BrokerSession {
                 },
             );
         }
-        let pump = tokio::spawn(pump(
-            Arc::clone(&self.inner),
-            remote,
-            id,
-            inbound_rx,
-        ));
+        let pump = tokio::spawn(pump(Arc::clone(&self.inner), remote, id, inbound_rx));
         self.inner.track_task(pump);
         if self.inner.out.send(Frame::Open { id }).await.is_err() {
             self.inner.remove_stream(id);
@@ -700,9 +695,7 @@ impl Inner {
             match streams.get_mut(&id) {
                 None => Outcome::Gone,
                 Some(slot) if slot.state.local_closed => Outcome::Gone,
-                Some(slot)
-                    if slot.state.unacked_bytes + payload.len() > REPLAY_BUFFER_BYTES =>
-                {
+                Some(slot) if slot.state.unacked_bytes + payload.len() > REPLAY_BUFFER_BYTES => {
                     Outcome::Overflow
                 }
                 Some(slot) => {
@@ -729,7 +722,14 @@ impl Inner {
         if self.out.is_attached() {
             // Backpressure like v1 while attached. A detach racing this
             // send fails it; the frame is retained and replays later.
-            let _ = self.out.send(Frame::Data2 { id, offset, payload }).await;
+            let _ = self
+                .out
+                .send(Frame::Data2 {
+                    id,
+                    offset,
+                    payload,
+                })
+                .await;
         }
         Ok(())
     }
@@ -925,7 +925,11 @@ async fn handle_frame(inner: &Arc<Inner>, frame: Frame) -> Result<(), FrameError
         Frame::Pong => Ok(()),
         Frame::Open { id } => on_open(inner, id).await,
         Frame::Data { id, payload } => deliver(inner, id, payload).await,
-        Frame::Data2 { id, offset, payload } => deliver_v2(inner, id, offset, payload).await,
+        Frame::Data2 {
+            id,
+            offset,
+            payload,
+        } => deliver_v2(inner, id, offset, payload).await,
         Frame::Ack { id, upto } => {
             let mut streams = inner.streams.lock().unwrap_or_else(|p| p.into_inner());
             let Some(slot) = streams.get_mut(&id) else {

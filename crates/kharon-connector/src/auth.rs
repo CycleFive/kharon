@@ -159,8 +159,9 @@ where
     if resume.len() > RESUME_TOKEN_MAX {
         return Err(AuthError::Protocol);
     }
-    let mut body =
-        Zeroizing::new(Vec::with_capacity(9 + agent_id.len() + token.len() + resume.len()));
+    let mut body = Zeroizing::new(Vec::with_capacity(
+        9 + agent_id.len() + token.len() + resume.len(),
+    ));
     body.extend_from_slice(MAGIC);
     body.push(WIRE_VERSION_V2);
     body.extend_from_slice(&(agent_id.len() as u16).to_be_bytes());
@@ -406,15 +407,23 @@ mod tests {
     async fn req_arch_006_v2_auth_round_trip_with_resume_token() {
         let (mut client, mut server) = tokio::io::duplex(1024);
         let resume = [7u8; crate::SESSION_TOKEN_BYTES];
-        write_client_hello_v2(&mut client, "assistant", "kh_tunnel_assistant_abcd", Some(&resume))
-            .await
-            .unwrap();
+        write_client_hello_v2(
+            &mut client,
+            "assistant",
+            "kh_tunnel_assistant_abcd",
+            Some(&resume),
+        )
+        .await
+        .unwrap();
         let AnyClientHello::V2(hello) = read_client_hello_any(&mut server).await.unwrap() else {
             panic!("a v2 hello must dispatch as v2");
         };
         assert_eq!(hello.agent_id, "assistant");
         assert_eq!(hello.token.as_str(), "kh_tunnel_assistant_abcd");
-        assert_eq!(hello.resume.as_deref().map(Vec::as_slice), Some(&resume[..]));
+        assert_eq!(
+            hello.resume.as_deref().map(Vec::as_slice),
+            Some(&resume[..])
+        );
 
         let issued = [9u8; crate::SESSION_TOKEN_BYTES];
         write_server_hello_v2(&mut server, AUTH_OK, Some(&issued), true)

@@ -17,7 +17,9 @@ use crate::auth::{
     read_server_hello, read_server_hello_v2, write_client_hello, write_client_hello_v2,
 };
 use crate::devtools::DiscoverSource;
-use crate::mux::{AgentCore, agent_core, agent_core_discovering, serve_agent, serve_agent_discovering};
+use crate::mux::{
+    AgentCore, agent_core, agent_core_discovering, serve_agent, serve_agent_discovering,
+};
 use crate::proxy::http_connect;
 use crate::tls::{TlsVersions, connect_pinned_stream, is_pin_mismatch};
 use crate::ws::{WsByteStream, ws_config};
@@ -251,13 +253,7 @@ pub async fn run_agent_v2(
         (Some(_), Some(token)) => Some(token.as_slice().to_vec()),
         _ => None,
     };
-    let session = match dial(
-        params,
-        &mut Vec::new(),
-        &AuthMode::V2 { resume },
-    )
-    .await
-    {
+    let session = match dial(params, &mut Vec::new(), &AuthMode::V2 { resume }).await {
         Ok(session) => session,
         Err(FinishError::Downgrade) => {
             // v1-only broker: fresh v1 session, resumability gone.
@@ -281,11 +277,7 @@ pub async fn run_agent_v2(
         ..
     } = session;
     state.token = session_token;
-    let keep = resumed
-        && state
-            .core
-            .as_ref()
-            .is_some_and(|core| !core.is_dead());
+    let keep = resumed && state.core.as_ref().is_some_and(|core| !core.is_dead());
     if !keep {
         if let Some(old) = state.core.take() {
             old.shutdown();
@@ -634,7 +626,11 @@ struct AuthInfo {
     resumed: bool,
 }
 
-async fn auth<S>(params: &AgentParams, tls: &mut S, mode: &AuthMode) -> Result<AuthInfo, FinishError>
+async fn auth<S>(
+    params: &AgentParams,
+    tls: &mut S,
+    mode: &AuthMode,
+) -> Result<AuthInfo, FinishError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -674,15 +670,13 @@ where
                 )
                 .await
                 .map_err(|_| ClientError::Protocol)?;
-                read_server_hello_v2(tls)
-                    .await
-                    .map_err(|e| match e {
-                        // The peer closed without a hello: how a
-                        // v1-only broker that predates the refusal
-                        // hello answers an offer it cannot parse.
-                        crate::auth::AuthError::Eof => ClientError::Disconnected,
-                        crate::auth::AuthError::Protocol => ClientError::Protocol,
-                    })
+                read_server_hello_v2(tls).await.map_err(|e| match e {
+                    // The peer closed without a hello: how a
+                    // v1-only broker that predates the refusal
+                    // hello answers an offer it cannot parse.
+                    crate::auth::AuthError::Eof => ClientError::Disconnected,
+                    crate::auth::AuthError::Protocol => ClientError::Protocol,
+                })
             };
             let hello = match tokio::time::timeout(LEG_TIMEOUT, exchange).await {
                 Ok(Ok(hello)) => hello,

@@ -78,7 +78,11 @@ mod proxy;
 mod tls;
 mod ws;
 
-pub use auth::{read_client_hello, read_server_hello, write_client_hello, write_server_hello};
+pub use auth::{
+    AnyClientHello, ClientHelloV2, ServerHelloV2, read_client_hello, read_client_hello_any,
+    read_server_hello, read_server_hello_v2, write_client_hello, write_client_hello_v2,
+    write_server_hello, write_server_hello_v2,
+};
 pub use client::{
     AgentParams, AuthedSession, Leg, Transport, check_once, connect_and_auth, run_agent_once,
 };
@@ -86,8 +90,11 @@ pub use devtools::{
     DevToolsEndpoint, DiscoverError, DiscoverSource, default_hermes_home, hermes_ephemeral_root,
     parse_devtools_active_port, read_devtools_active_port, resolve_devtools,
 };
-pub use frame::{Frame, encode_frame};
-pub use mux::{BrokerSession, MuxIo, OpenError, serve_agent, spawn_broker};
+pub use frame::{Frame, encode_frame, encode_frame_v2};
+pub use mux::{
+    AgentCore, BrokerSession, MuxIo, OpenError, agent_core, agent_core_discovering, serve_agent,
+    spawn_broker, spawn_broker_v2,
+};
 pub use proxy::{connect_http_proxy, proxy_creds_line};
 pub use tls::{
     CertSha256, TlsMaterialError, TlsVersions, connect_pinned, connect_pinned_stream, pin_of_der,
@@ -208,6 +215,10 @@ fn upgrade_text(status: u16) -> String {
 pub const MAGIC: &[u8; 4] = b"KHCN";
 /// Bump when an auth body or frame stops being readable as v1.
 pub const WIRE_VERSION: u8 = 1;
+/// Wire v2 (REQ-ARCH-006): resumable sessions. The client hello's version
+/// byte is the offer; the broker dispatches on it before parsing the body
+/// and selects v1 or v2. v1 remains accepted until formally dropped.
+pub const WIRE_VERSION_V2: u8 = 2;
 
 /// Largest auth body (length prefix not included).
 pub const AUTH_MAX: usize = 1024;
@@ -236,10 +247,33 @@ pub const FRAME_DATA: u8 = 2;
 pub const FRAME_CLOSE: u8 = 3;
 pub const FRAME_PING: u8 = 4;
 pub const FRAME_PONG: u8 = 5;
+/// v2 only: payload is a `u64be`, the highest contiguous byte the sender
+/// of the ACK has received on that stream (REQ-ARCH-006).
+pub const FRAME_ACK: u8 = 6;
 
 pub const CLOSE_NORMAL: u8 = 0;
 pub const CLOSE_DIAL_FAILED: u8 = 1;
 pub const CLOSE_RESET: u8 = 2;
+/// v2 only: the stream's replay buffer overflowed; that stream alone
+/// closes (REQ-ARCH-006).
+pub const CLOSE_REPLAY_OVERFLOW: u8 = 3;
+
+/// How long a dropped v2 session core is parked for a resume, from the
+/// broker's detection of the drop (REQ-ARCH-006). The real stall bound
+/// is detection + grace: detection is bounded by [`IDLE_TIMEOUT`], so
+/// today it is ~90 s + 30 s. Request and fill deadlines are *not*
+/// paused by parking.
+pub const GRACE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+/// Per-stream cap on retained, unacknowledged bytes in a v2 replay
+/// buffer (REQ-ARCH-006). Byte-denominated, not frame-counted.
+pub const REPLAY_BUFFER_BYTES: usize = 256 * 1024;
+/// A receiver ACKs a v2 stream when its inbound queue drains or this
+/// many bytes have arrived since the last ACK, whichever comes first.
+pub const ACK_COALESCE_BYTES: u64 = 64 * 1024;
+/// Length of the opaque session token a v2 server hello issues.
+pub const SESSION_TOKEN_BYTES: usize = 32;
+/// Largest resume token a v2 client hello may present.
+pub const RESUME_TOKEN_MAX: usize = 64;
 
 /// Duplex buffer between a CDP byte stream and the frame pump.
 ///

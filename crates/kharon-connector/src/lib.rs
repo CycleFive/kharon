@@ -42,6 +42,63 @@
 //! again. A new authenticated session for the same agent replaces the
 //! previous one; streams on the old session fail.
 //!
+//! # Wire version 2 (REQ-ARCH-006)
+//!
+//! v2 makes a session resumable across a transport drop. The session
+//! core — stream ids, per-stream byte counters, replay buffers, and on
+//! the agent its loopback connections — is split from the transport
+//! (reader/writer/ping tasks), which detaches on a drop and can
+//! reattach.
+//!
+//! - **Negotiation.** The client hello's version byte is the offer;
+//!   the broker dispatches on it before parsing the body
+//!   ([`read_client_hello_any`]) and selects v1 or v2. Both are
+//!   accepted concurrently until v1 is formally dropped. A v2 agent
+//!   answered by a v1-only broker (a v1-shaped refusal, or a close
+//!   before the hello) retries as v1: the downgrade loses
+//!   resumability only — the pin and the credential check are
+//!   version-independent. The WebSocket subprotocol stays
+//!   [`WS_SUBPROTOCOL`]: it versions the outer binding, not the wire.
+//! - **Auth.** The v2 client hello is the v1 record plus `u16be`
+//!   resume length and an opaque resume token (0 = none). The v2
+//!   server hello on [`AUTH_OK`] is `KHCN`, version, status, flags
+//!   (bit 0: this attach resumed a parked session), `u16be` token
+//!   length, and a fresh session token of [`SESSION_TOKEN_BYTES`]
+//!   bytes. The token is single-use and rotates on every resume; the
+//!   broker stores only its hash. It never authenticates by itself:
+//!   the full credential check runs first on every attach, and a
+//!   wrong or expired token starts a normal new session.
+//! - **Frames.** DATA carries a `u64be` cumulative byte offset after
+//!   the length (a 17-byte header), so a gap or overlap at a
+//!   drop boundary is detectable instead of silently corrupting the
+//!   stream. [`FRAME_ACK`] (payload `u64be`) acknowledges the highest
+//!   contiguous byte received on a stream; a receiver ACKs when its
+//!   inbound queue drains or every [`ACK_COALESCE_BYTES`] arrive.
+//!   Each side retains unacknowledged frames per stream in a
+//!   byte-denominated, zeroizing buffer capped at
+//!   [`REPLAY_BUFFER_BYTES`]; overflow closes that stream only, with
+//!   [`CLOSE_REPLAY_OVERFLOW`], whether attached or parked. On a
+//!   resume both sides replay their unacknowledged suffix; duplicates
+//!   (whose ACK was lost) are dropped by offset.
+//! - **Parking and grace.** A drop parks the core for
+//!   [`GRACE_WINDOW`] (30 s) from the broker's detection of the drop.
+//!   Detection is bounded by [`IDLE_TIMEOUT`], so the real stall bound
+//!   is detection + grace — about 90 s + 30 s today. Request and fill
+//!   deadlines are **not** paused by parking. On expiry the parked
+//!   session is torn down exactly as a v1 session is on transport
+//!   death, and its unacknowledged bytes are discarded, never
+//!   delivered late: a command already delivered whose reply was
+//!   stranded stays an unknown outcome (that is #430 layer 2's job,
+//!   and the safety argument for this layer). A parked session reads
+//!   as absent to new streams. A non-resuming attach (a `--check`
+//!   probe included), an owner disconnect, or the session
+//!   credential's own expiry destroys parked state at once — the
+//!   effective grace is `min(GRACE_WINDOW, time to expiry)`
+//!   (REQ-OAU-009). A resume against a still-live session is a
+//!   takeover of its core; a resume is not a replacement and emits
+//!   neither a detach nor a `connector_replaced` record, and the
+//!   session's identity and "session since" survive it.
+//!
 //! # Transport: WebSocket
 //!
 //! The same inner stack (pinned TLS, auth record, frames) can run inside a

@@ -37,9 +37,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use kharon_connector::{
-    AUTH_OK, AUTH_PROTOCOL, AUTH_UNAUTHORIZED, BrokerSession, MuxIo, WS_PREAUTH_SLOTS,
-    read_client_hello, spawn_broker, write_server_hello,
+    AUTH_OK, AUTH_PROTOCOL, AUTH_UNAUTHORIZED, AnyClientHello, BrokerSession, GRACE_WINDOW, MuxIo,
+    SESSION_TOKEN_BYTES, WIRE_VERSION_V2, WS_PREAUTH_SLOTS, read_client_hello_any, spawn_broker,
+    spawn_broker_v2, write_server_hello, write_server_hello_v2,
 };
+use rand::RngCore;
+use sha2::{Digest, Sha256};
 pub use kharon_connector::{
     AgentParams, ClientError, connect_pinned, pin_of_der, run_agent_once, server_config_from_pem,
 };
@@ -358,6 +361,25 @@ struct Live {
     /// hex of the access token that authenticated the hello. `None`
     /// for a tunnel credential, which no record revocation can end.
     token_hash: Option<String>,
+    /// The wire version the session speaks (REQ-ARCH-006).
+    wire_version: u8,
+    /// v2 only: SHA-256 hex of the session (resume) token the current
+    /// server hello issued. Rotated on every attach; the plaintext is
+    /// never stored. `None` on a v1 session.
+    resume_hash: Option<String>,
+    /// v2 only: while the core is parked, when its grace window ends.
+    /// `None` while a transport is attached.
+    parked_deadline: Option<Instant>,
+}
+
+/// SHA-256 of `bytes`, lowercase hex — the shape token records use.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 impl Live {
@@ -530,15 +552,18 @@ impl Hub {
         }
     }
 
-    /// Whether `agent_id` has a live authenticated session. A session past
-    /// its token's expiry is not one, even before its timer runs.
+    /// Whether `agent_id` has a live authenticated session with a
+    /// transport attached. A session past its token's expiry is not
+    /// one, even before its timer runs; a parked v2 session (REQ-ARCH-006)
+    /// reads as absent here — it exists, but nothing can use it until
+    /// it resumes.
     pub fn is_connected(&self, agent_id: &str) -> bool {
         let now = unix_now();
         self.sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(agent_id)
-            .is_some_and(|live| self.live_now(live, now))
+            .is_some_and(|live| self.live_now(live, now) && live.session.transport_up())
     }
 
     /// When `agent_id`'s live session attached (Unix seconds), or
@@ -594,14 +619,130 @@ impl Hub {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(agent_id)
-            .filter(|live| self.live_now(live, now))
+            .filter(|live| self.live_now(live, now) && live.session.transport_up())
             .map(|live| live.session.clone())
+    }
+
+    /// The checks a resume must pass against a parked (or, for a
+    /// takeover, still-attached) v2 session, in order: it is a v2
+    /// session, the presenting attach authenticated with the *same*
+    /// credential binding (same Connect record / expiry; tunnel
+    /// credentials bind by agent id alone), the session is still live
+    /// under the [`Hub::live_now`] rule, its grace window has not run
+    /// out, and the presented token's hash is the current one.
+    fn resume_ok(
+        &self,
+        live: &Live,
+        presented_hash: &str,
+        expires_at: Option<u64>,
+        cred_token_hash: Option<&str>,
+        now_unix: u64,
+        now: Instant,
+    ) -> bool {
+        live.wire_version == WIRE_VERSION_V2
+            && live.expires_at == expires_at
+            && live.token_hash.as_deref() == cred_token_hash
+            && self.live_now(live, now_unix)
+            && live.parked_deadline.is_none_or(|d| now < d)
+            && live.resume_hash.as_deref() == Some(presented_hash)
+    }
+
+    /// Whether a v2 attach presenting `presented_hash` would resume
+    /// `agent`'s session. Read-only; the hello's `resumed` flag is set
+    /// from this, and [`Hub::resume_attach`] re-checks authoritatively.
+    pub fn resume_check(
+        &self,
+        agent: &str,
+        presented_hash: &str,
+        expires_at: Option<u64>,
+        cred_token_hash: Option<&str>,
+    ) -> bool {
+        let map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        match map.get(agent) {
+            Some(live) => self.resume_ok(
+                live,
+                presented_hash,
+                expires_at,
+                cred_token_hash,
+                unix_now(),
+                Instant::now(),
+            ),
+            None => false,
+        }
+    }
+
+    /// Resume `agent`'s parked v2 session: rotate its resume-token hash
+    /// to `new_hash` (the presented token is single-use) and clear the
+    /// parked mark. Returns the session, its `Live` id, its original
+    /// attach time and its replaced flag — the session's identity and
+    /// "session since" survive a resume (REQ-ARCH-006). `None` when
+    /// any check in [`Hub::resume_ok`] fails; the caller then starts a
+    /// normal new session, whose insert destroys the parked state.
+    pub fn resume_attach(
+        &self,
+        agent: &str,
+        presented_hash: &str,
+        expires_at: Option<u64>,
+        cred_token_hash: Option<&str>,
+        new_hash: Option<String>,
+    ) -> Option<(BrokerSession, u64, Instant, Arc<AtomicBool>)> {
+        let out = {
+            let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let live = map.get_mut(agent)?;
+            if !self.resume_ok(
+                live,
+                presented_hash,
+                expires_at,
+                cred_token_hash,
+                unix_now(),
+                Instant::now(),
+            ) {
+                return None;
+            }
+            live.resume_hash = new_hash;
+            live.parked_deadline = None;
+            (
+                live.session.clone(),
+                live.id,
+                live.since,
+                Arc::clone(&live.replaced),
+            )
+        };
+        self.changed.notify_waiters();
+        Some(out)
+    }
+
+    /// Mark `agent`'s session `id` parked until `deadline` (the serve
+    /// task observed its transport detach). Parked sessions are absent
+    /// to [`Hub::session`] and [`Hub::is_connected`].
+    pub fn mark_parked(&self, agent: &str, id: u64, deadline: Instant) {
+        let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(live) = map.get_mut(agent)
+            && live.id == id
+        {
+            live.parked_deadline = Some(deadline);
+        }
+        drop(map);
+        self.changed.notify_waiters();
+    }
+
+    /// Clear `agent`'s parked mark (a transport attached again).
+    pub fn mark_attached(&self, agent: &str, id: u64) {
+        let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(live) = map.get_mut(agent)
+            && live.id == id
+        {
+            live.parked_deadline = None;
+        }
+        drop(map);
+        self.changed.notify_waiters();
     }
 
     /// Register `session` for `agent`, evicting (and flagging as replaced)
     /// any older session. Returns the new session's id and its flag.
     /// `transport` is the new session's; an eviction is audited with it
     /// (`connector_replaced`, #199) after the sessions lock is released.
+    #[allow(clippy::too_many_arguments)]
     fn insert(
         &self,
         agent: String,
@@ -609,6 +750,8 @@ impl Hub {
         transport: SessionTransport,
         expires_at: Option<u64>,
         token_hash: Option<String>,
+        wire_version: u8,
+        resume_hash: Option<String>,
     ) -> (u64, Arc<AtomicBool>) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let replaced = Arc::new(AtomicBool::new(false));
@@ -621,6 +764,9 @@ impl Hub {
             since_unix: unix_now(),
             expires_at,
             token_hash,
+            wire_version,
+            resume_hash,
+            parked_deadline: None,
         };
         let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let old_age = map.insert(agent.clone(), live).map(|old| {
@@ -689,12 +835,19 @@ impl Hub {
         })
     }
 
-    fn remove_if(&self, agent: &str, id: u64) {
+    /// Remove `agent`'s session when it is still the one registered
+    /// under `id`. Returns whether it removed anything — a serve task
+    /// reports the detach only when its own removal landed, so a
+    /// superseded task (takeover) stays silent.
+    fn remove_if(&self, agent: &str, id: u64) -> bool {
         let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         if map.get(agent).is_some_and(|live| live.id == id) {
             map.remove(agent);
             drop(map);
             self.changed.notify_waiters();
+            true
+        } else {
+            false
         }
     }
 }
@@ -750,6 +903,64 @@ async fn stopped(stop: &mut Option<watch::Receiver<bool>>) {
     std::future::pending::<()>().await;
 }
 
+/// A successfully authenticated socket, ready to serve. The credential
+/// check ran in full, whatever the version (REQ-ARCH-006: a resume
+/// token never authenticates by itself).
+struct Authed<S> {
+    tls: tokio_rustls::server::TlsStream<S>,
+    agent_id: String,
+    /// Connect expiry of the credential (tunnel credentials: `None`).
+    expires_at: Option<u64>,
+    /// Connect record hash of the credential (tunnel: `None`).
+    token_hash: Option<String>,
+    /// The wire version the hello offered and the broker selected.
+    version: u8,
+    /// SHA-256 hex of the resume token the hello presented (v2 only).
+    resume_presented: Option<String>,
+    /// The session token this attach issues (v2 only): plaintext, for
+    /// the server hello. The Hub stores only its hash.
+    issued_token: Option<Vec<u8>>,
+}
+
+/// Answer `AUTH_OK` for the hello's version. On v2 that means issuing
+/// a fresh session token; `resumed` is the Hub's read-only verdict on
+/// the presented token (the serve path re-checks authoritatively).
+async fn write_ok<S>(
+    tls: &mut tokio_rustls::server::TlsStream<S>,
+    hub: &Hub,
+    hello: &AnyClientHello,
+    expires_at: Option<u64>,
+    token_hash: Option<String>,
+) -> Option<(Option<String>, Option<Vec<u8>>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if hello.version() != WIRE_VERSION_V2 {
+        if write_server_hello(tls, AUTH_OK).await.is_err() {
+            return None;
+        }
+        return Some((None, None));
+    }
+    let mut issued = vec![0u8; SESSION_TOKEN_BYTES];
+    rand::thread_rng().fill_bytes(&mut issued);
+    let presented = hello.resume().map(sha256_hex);
+    let resumed = presented.as_ref().is_some_and(|ph| {
+        hub.resume_check(
+            hello.agent_id(),
+            ph,
+            expires_at,
+            token_hash.as_deref(),
+        )
+    });
+    if write_server_hello_v2(tls, AUTH_OK, Some(&issued), resumed)
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    Some((presented, Some(issued)))
+}
+
 /// The pre-auth half: inner TLS, hello, Argon2id. All of it, up to the
 /// start of the hash, must finish by `deadline`. `permit` (the pre-auth
 /// slot) is dropped as soon as the Argon2id result is known.
@@ -761,12 +972,7 @@ async fn authenticate<S>(
     hub: &Arc<Hub>,
     deadline: Instant,
     permit: OwnedSemaphorePermit,
-) -> Option<(
-    tokio_rustls::server::TlsStream<S>,
-    String,
-    Option<u64>,
-    Option<String>,
-)>
+) -> Option<Authed<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -776,7 +982,9 @@ where
         }
         return None;
     };
-    let hello = match timeout_at(deadline, read_client_hello(&mut tls)).await {
+    // REQ-ARCH-006: the version byte is the offer. Dispatch on it
+    // before the body parse, so v1 and v2 hellos are both accepted.
+    let hello = match timeout_at(deadline, read_client_hello_any(&mut tls)).await {
         Ok(Ok(hello)) => hello,
         _ => {
             if transport == SessionTransport::Ws {
@@ -785,6 +993,8 @@ where
             // The slot is still held here, so this write may not outlive
             // the socket's deadline either. Best effort: a write that is
             // ready at once still goes out, and it adds no hold time.
+            // The refusal is v1-shaped whatever the peer offered: for a
+            // v2 agent that is exactly its downgrade signal.
             let _ = timeout_at(
                 deadline.min(Instant::now() + TRAILING_HELLO_WRITE),
                 write_server_hello(&mut tls, AUTH_PROTOCOL),
@@ -793,20 +1003,38 @@ where
             return None;
         }
     };
+    let version = hello.version();
     // #235 D2: dispatch on the token's prefix after the hello parses and
     // before any Argon2id permit. A Connect access token is a hash lookup;
     // a refresh token is refused outright. Neither may spend a permit.
-    if let Some(verdict) = hub.check_connect(&hello.agent_id, hello.token.as_str(), unix_now()) {
+    if let Some(verdict) = hub.check_connect(hello.agent_id(), hello.token(), unix_now()) {
         drop(permit);
         return match verdict {
             Ok((expires_at, token_hash)) => {
-                if write_server_hello(&mut tls, AUTH_OK).await.is_err() {
-                    return None;
-                }
-                Some((tls, hello.agent_id, Some(expires_at), Some(token_hash)))
+                let (resume_presented, issued_token) =
+                    write_ok(&mut tls, hub, &hello, Some(expires_at), Some(token_hash.clone()))
+                        .await?;
+                Some(Authed {
+                    tls,
+                    agent_id: hello.agent_id().to_owned(),
+                    expires_at: Some(expires_at),
+                    token_hash: Some(token_hash),
+                    version,
+                    resume_presented,
+                    issued_token,
+                })
             }
             Err(detail) => {
-                refuse(&mut tls, peer, transport, hub, &hello.agent_id, detail).await;
+                refuse(
+                    &mut tls,
+                    peer,
+                    transport,
+                    hub,
+                    hello.agent_id(),
+                    detail,
+                    version,
+                )
+                .await;
                 None
             }
         };
@@ -823,8 +1051,8 @@ where
         }
         return None;
     };
-    let agent_id = hello.agent_id.clone();
-    let token = hello.token.clone();
+    let agent_id = hello.agent_id().to_owned();
+    let token = hello.token().to_owned();
     let tokens_hub = Arc::clone(hub);
     // The Argon2id permit moves into the blocking task: it is released when
     // the hash returns, even if this future was dropped meanwhile. A hash
@@ -838,18 +1066,26 @@ where
     .await;
     drop(permit);
     if matches!(authed, Ok(Ok(()))) {
-        if write_server_hello(&mut tls, AUTH_OK).await.is_err() {
-            return None;
-        }
-        Some((tls, hello.agent_id, None, None))
+        let (resume_presented, issued_token) =
+            write_ok(&mut tls, hub, &hello, None, None).await?;
+        Some(Authed {
+            tls,
+            agent_id: hello.agent_id().to_owned(),
+            expires_at: None,
+            token_hash: None,
+            version,
+            resume_presented,
+            issued_token,
+        })
     } else {
         refuse(
             &mut tls,
             peer,
             transport,
             hub,
-            &hello.agent_id,
+            hello.agent_id(),
             AuthFailDetail::Unauthorized,
+            version,
         )
         .await;
         None
@@ -859,6 +1095,7 @@ where
 /// The refusal tail shared by both credential paths: count or log it,
 /// audit it for an auditable id, and answer `AUTH_UNAUTHORIZED` within
 /// [`TRAILING_HELLO_WRITE`]. The pre-auth slot is already released.
+#[allow(clippy::too_many_arguments)]
 async fn refuse<S>(
     tls: &mut tokio_rustls::server::TlsStream<S>,
     peer: SocketAddr,
@@ -866,6 +1103,7 @@ async fn refuse<S>(
     hub: &Hub,
     claimed: &str,
     detail: AuthFailDetail,
+    version: u8,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -877,11 +1115,21 @@ async fn refuse<S>(
         hub.report(ConnectorEvent::Refused { peer });
     }
     hub.audit_auth_fail_with(claimed, transport, detail);
-    let _ = timeout(
-        TRAILING_HELLO_WRITE,
-        write_server_hello(tls, AUTH_UNAUTHORIZED),
-    )
-    .await;
+    // The refusal is written in the version the peer offered, so a v2
+    // agent reads a refusal, not a downgrade signal.
+    if version == WIRE_VERSION_V2 {
+        let _ = timeout(
+            TRAILING_HELLO_WRITE,
+            write_server_hello_v2(tls, AUTH_UNAUTHORIZED, None, false),
+        )
+        .await;
+    } else {
+        let _ = timeout(
+            TRAILING_HELLO_WRITE,
+            write_server_hello(tls, AUTH_UNAUTHORIZED),
+        )
+        .await;
+    }
 }
 
 /// Run one connector socket from inner TLS to detach. `stop` ends the
@@ -904,9 +1152,34 @@ async fn authenticate_and_serve<S>(
         a = authenticate(stream, peer, transport, acceptor, &hub, deadline, permit) => a,
         () = stopped(&mut stop) => return,
     };
-    let Some((tls, agent_id, expires_at, token_hash)) = authed else {
+    let Some(authed) = authed else {
         return;
     };
+    let Authed {
+        tls,
+        agent_id,
+        expires_at,
+        token_hash,
+        version,
+        resume_presented,
+        issued_token,
+    } = authed;
+    if version == WIRE_VERSION_V2 {
+        serve_v2(
+            tls,
+            peer,
+            transport,
+            hub,
+            agent_id,
+            expires_at,
+            token_hash,
+            resume_presented,
+            issued_token,
+            stop,
+        )
+        .await;
+        return;
+    }
     let session = spawn_broker(tls);
     let since = Instant::now();
     // Report before the session is visible, so anyone who sees
@@ -922,6 +1195,8 @@ async fn authenticate_and_serve<S>(
         transport,
         expires_at,
         token_hash,
+        kharon_connector::WIRE_VERSION,
+        None,
     );
     // #235 D5: a Connect session ends when its access token expires, with
     // no grace. The drop is the ordinary detach line, not an audit entry.
@@ -947,6 +1222,144 @@ async fn authenticate_and_serve<S>(
         secs: since.elapsed().as_secs(),
         replaced: replaced.load(Ordering::SeqCst),
     });
+}
+
+/// Serve one v2 attach (REQ-ARCH-006). A resume reattaches this
+/// transport to the parked session core — no `Attached` report, no
+/// insert, no replacement: the session's identity and its `Live`
+/// entry survive. Anything else is a normal new session whose insert
+/// evicts whatever came before, parked state included (#281).
+///
+/// The owning task watches the core until it dies, the credential
+/// expires, the daemon stops it, or the parked grace window runs out
+/// — grace expiry runs the ordinary v1 teardown against the parked
+/// state (core shutdown, ordinary `Detached`). A task superseded by a
+/// takeover leaves silently: the newer attach owns the core now.
+#[allow(clippy::too_many_arguments)]
+async fn serve_v2<S>(
+    tls: tokio_rustls::server::TlsStream<S>,
+    peer: SocketAddr,
+    transport: SessionTransport,
+    hub: Arc<Hub>,
+    agent_id: String,
+    expires_at: Option<u64>,
+    token_hash: Option<String>,
+    resume_presented: Option<String>,
+    issued_token: Option<Vec<u8>>,
+    mut stop: Option<watch::Receiver<bool>>,
+) where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let issued_hash = issued_token.map(|t| sha256_hex(&t));
+    let resumed = resume_presented.and_then(|presented| {
+        hub.resume_attach(
+            &agent_id,
+            &presented,
+            expires_at,
+            token_hash.as_deref(),
+            issued_hash.clone(),
+        )
+    });
+    let (session, id, since, replaced, my_epoch) = match resumed {
+        Some((session, id, since, replaced)) => {
+            let epoch = session.attach(tls).await;
+            (session, id, since, replaced, epoch)
+        }
+        None => {
+            let session = spawn_broker_v2(tls);
+            let since = Instant::now();
+            // Report before the session is visible, as on the v1 path.
+            hub.report(ConnectorEvent::Attached {
+                agent_id: agent_id.clone(),
+                transport,
+                peer,
+            });
+            let (id, replaced) = hub.insert(
+                agent_id.clone(),
+                session.clone(),
+                transport,
+                expires_at,
+                token_hash,
+                WIRE_VERSION_V2,
+                issued_hash,
+            );
+            let epoch = session.epoch();
+            (session, id, since, replaced, epoch)
+        }
+    };
+    // #235 D5, unchanged by v2: the session dies at its credential's
+    // expiry. Parking never extends past it — the effective grace is
+    // min(GRACE_WINDOW, time to expiry), enforced by both this timer
+    // and the deadline computed below.
+    let expiry = async {
+        match expires_at {
+            Some(exp) => {
+                let left = exp.saturating_sub(unix_now());
+                tokio::time::sleep(Duration::from_secs(left)).await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(expiry);
+    let mut parked_deadline: Option<Instant> = None;
+    let teardown = loop {
+        let grace = async {
+            match parked_deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            () = session.closed() => break true,
+            () = stopped(&mut stop) => {
+                session.shutdown();
+                break true;
+            }
+            () = &mut expiry => {
+                session.shutdown();
+                break true;
+            }
+            () = grace => {
+                // Grace expired: today's teardown, verbatim, against
+                // the parked state. Unacknowledged bytes are discarded
+                // with the core, never delivered late.
+                session.shutdown();
+                break true;
+            }
+            () = session.changed() => {
+                if session.epoch() != my_epoch {
+                    // A takeover attached a newer transport. It owns
+                    // the core; this task leaves without a report.
+                    break false;
+                }
+                if session.is_dead() {
+                    break true;
+                }
+                if session.transport_up() {
+                    parked_deadline = None;
+                    hub.mark_attached(&agent_id, id);
+                } else {
+                    let now = Instant::now();
+                    let mut deadline = now + GRACE_WINDOW;
+                    if let Some(exp) = expires_at {
+                        let left = Duration::from_secs(exp.saturating_sub(unix_now()));
+                        deadline = deadline.min(now + left);
+                    }
+                    parked_deadline = Some(deadline);
+                    hub.mark_parked(&agent_id, id, deadline);
+                }
+            }
+        }
+    };
+    if teardown && hub.remove_if(&agent_id, id) {
+        hub.report(ConnectorEvent::Detached {
+            agent_id,
+            transport,
+            peer,
+            secs: since.elapsed().as_secs(),
+            replaced: replaced.load(Ordering::SeqCst),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1127,6 +1540,8 @@ mod tests {
             SessionTransport::Ws,
             Some(now + 3600),
             None,
+            kharon_connector::WIRE_VERSION,
+            None,
         );
         assert!(hub.is_connected(CID));
         assert!(hub.session(CID).is_some());
@@ -1136,6 +1551,8 @@ mod tests {
             session,
             SessionTransport::Ws,
             Some(now.saturating_sub(1)),
+            None,
+            kharon_connector::WIRE_VERSION,
             None,
         );
         assert!(hub.sessions.lock().unwrap().contains_key(CID));
@@ -1455,5 +1872,186 @@ mod tests {
             "returned {past:?} after the deadline"
         );
         assert_eq!(run.auth_fail, 0);
+    }
+
+    /// A parked v2 session for "assistant", resume hash `hash1`. The
+    /// duplex peer is returned so the transport stays up until the
+    /// test parks it.
+    fn parked_v2(hub: &Hub) -> (BrokerSession, u64, tokio::io::DuplexStream) {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let session = spawn_broker_v2(a);
+        let (id, _) = hub.insert(
+            "assistant".into(),
+            session.clone(),
+            SessionTransport::Tls,
+            None,
+            None,
+            WIRE_VERSION_V2,
+            Some("hash1".into()),
+        );
+        session.detach_transport();
+        hub.mark_parked("assistant", id, Instant::now() + GRACE_WINDOW);
+        (session, id, b)
+    }
+
+    /// REQ-ARCH-006: a parked session is absent to stream lookups and
+    /// to `is_connected`, but its identity and "session since" survive,
+    /// and the right token resumes it — once, with rotation.
+    #[tokio::test]
+    async fn parked_v2_is_absent_but_resumable_and_rotates() {
+        let (hub, _) = hub();
+        let (session, id, _peer) = parked_v2(&hub);
+        assert!(!hub.is_connected("assistant"), "parked reads as absent");
+        assert!(hub.session("assistant").is_none());
+        let since = hub.session_since("assistant");
+        assert!(since.is_some(), "session since survives parking");
+
+        // Wrong token: refused, and the parked state is untouched
+        // (the *caller's* follow-up insert is what destroys it).
+        assert!(
+            hub.resume_attach("assistant", "wrong", None, None, Some("hashX".into()))
+                .is_none()
+        );
+        assert!(hub.resume_check("assistant", "hash1", None, None));
+
+        let (resumed, rid, rsince, _) = hub
+            .resume_attach("assistant", "hash1", None, None, Some("hash2".into()))
+            .expect("the current token resumes");
+        assert_eq!(rid, id, "the Live id survives a resume");
+        assert_eq!(resumed.id(), session.id(), "the same core resumes");
+        assert_eq!(rsince, {
+            let map = hub.sessions.lock().unwrap();
+            map.get("assistant").unwrap().since
+        });
+        assert_eq!(hub.session_since("assistant"), since);
+        // Single-use: the presented token is consumed; its replacement
+        // is the current one now.
+        assert!(
+            hub.resume_attach("assistant", "hash1", None, None, Some("hash3".into()))
+                .is_none()
+        );
+        assert!(hub.resume_check("assistant", "hash2", None, None));
+    }
+
+    /// REQ-ARCH-006 / #281: a non-resuming attach (here a v1 session,
+    /// which is what a `--check` probe makes) destroys parked state.
+    #[tokio::test]
+    async fn non_resuming_attach_destroys_parked_v2() {
+        let (hub, _) = hub();
+        let (session, _id, _peer) = parked_v2(&hub);
+        let (a, _b) = tokio::io::duplex(1024);
+        let probe = spawn_broker(a);
+        hub.insert(
+            "assistant".into(),
+            probe,
+            SessionTransport::Tls,
+            None,
+            None,
+            kharon_connector::WIRE_VERSION,
+            None,
+        );
+        assert!(session.is_dead(), "the parked core was shut down");
+        assert!(
+            hub.resume_attach("assistant", "hash1", None, None, Some("hash2".into()))
+                .is_none(),
+            "nothing parked remains to resume"
+        );
+    }
+
+    /// REQ-ARCH-006: grace is bounded by the credential. A parked
+    /// Connect session past its `expires_at`, or parked past its grace
+    /// deadline, cannot be resurrected.
+    #[tokio::test]
+    async fn parked_v2_resume_is_bounded_by_credential_and_grace() {
+        let (hub, _) = connect_hub();
+        let now = unix_now();
+        let (a, _b) = tokio::io::duplex(64 * 1024);
+        let session = spawn_broker_v2(a);
+        let (id, _) = hub.insert(
+            CID.into(),
+            session.clone(),
+            SessionTransport::Ws,
+            Some(now + 3600),
+            Some("kh_at_good".into()),
+            WIRE_VERSION_V2,
+            Some("hash1".into()),
+        );
+        session.detach_transport();
+        // Parked past its grace deadline.
+        hub.mark_parked(CID, id, Instant::now() - Duration::from_secs(1));
+        assert!(
+            hub.resume_attach(
+                CID,
+                "hash1",
+                Some(now + 3600),
+                Some("kh_at_good"),
+                Some("hash2".into())
+            )
+            .is_none(),
+            "grace ran out"
+        );
+        // Within grace, but the credential binding has moved on
+        // (a different record): no resume.
+        hub.mark_parked(CID, id, Instant::now() + GRACE_WINDOW);
+        assert!(
+            hub.resume_attach(
+                CID,
+                "hash1",
+                Some(now + 3600),
+                Some("kh_at_other"),
+                Some("hash2".into())
+            )
+            .is_none(),
+            "the binding must be the same record"
+        );
+        // The same binding resumes.
+        assert!(
+            hub.resume_attach(
+                CID,
+                "hash1",
+                Some(now + 3600),
+                Some("kh_at_good"),
+                Some("hash2".into())
+            )
+            .is_some()
+        );
+        // And an already-expired credential never resumes, parked or not.
+        let (hub, _) = connect_hub();
+        let (a, _b) = tokio::io::duplex(64 * 1024);
+        let session = spawn_broker_v2(a);
+        let (id, _) = hub.insert(
+            CID.into(),
+            session,
+            SessionTransport::Ws,
+            Some(now.saturating_sub(1)),
+            Some("kh_at_good".into()),
+            WIRE_VERSION_V2,
+            Some("hash1".into()),
+        );
+        hub.mark_parked(CID, id, Instant::now() + GRACE_WINDOW);
+        assert!(
+            hub.resume_attach(
+                CID,
+                "hash1",
+                Some(now.saturating_sub(1)),
+                Some("kh_at_good"),
+                Some("hash2".into())
+            )
+            .is_none(),
+            "expiry is a hard bound (REQ-OAU-009)"
+        );
+    }
+
+    /// REQ-ARCH-006: `Hub::disconnect` reaches parked state too.
+    #[tokio::test]
+    async fn disconnect_destroys_parked_v2() {
+        let (hub, _) = hub();
+        let (session, _id, _peer) = parked_v2(&hub);
+        hub.disconnect("assistant");
+        assert!(session.is_dead());
+        assert!(
+            hub.resume_attach("assistant", "hash1", None, None, Some("hash2".into()))
+                .is_none()
+        );
     }
 }

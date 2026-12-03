@@ -235,6 +235,15 @@ struct StreamState {
     recv_since_ack: u64,
     /// This side has ended the stream (a CLOSE is sent or queued).
     local_closed: bool,
+    /// The peer has ended the stream (its CLOSE arrived). The slot
+    /// is removed only once it is closed from both sides: the first
+    /// CLOSE does not remove it, it closes the inbound queue so the
+    /// pump drains, ends, and answers with this side's own CLOSE
+    /// behind its tail (REQ-ARCH-006, Nyx review R5 on PR #432 —
+    /// removing the slot on the first CLOSE stranded the closing
+    /// side's `local_closed` slot forever, and `alloc_id` counted
+    /// the leak until `open_stream` hit [`MAX_STREAMS`]).
+    peer_closed: bool,
     /// A CLOSE this side owes the peer, held until the stream's
     /// retained frames have been replayed on the next attach: a CLOSE
     /// that went out first would make the peer drop the slot, and the
@@ -348,6 +357,12 @@ impl AgentCore {
 
     /// Resolves at the next transport-state change (attach, detach)
     /// or death after this call.
+    ///
+    /// Hidden (Nyx review nit N2, PR #432): subscribing at call time
+    /// makes this shape lost-wakeup-prone for check-then-wait loops.
+    /// Kept for compatibility; loop callers must use
+    /// [`Self::subscribe_changed`], taken *before* the check.
+    #[doc(hidden)]
     pub async fn changed(&self) {
         self.inner.changed().await;
     }
@@ -472,6 +487,12 @@ impl BrokerSession {
 
     /// Resolves at the next transport-state change (attach, detach)
     /// or death after this call.
+    ///
+    /// Hidden (Nyx review nit N2, PR #432): subscribing at call time
+    /// makes this shape lost-wakeup-prone for check-then-wait loops.
+    /// Kept for compatibility; loop callers must use
+    /// [`Self::subscribe_changed`], taken *before* the check.
+    #[doc(hidden)]
     pub async fn changed(&self) {
         self.inner.changed().await;
     }
@@ -915,15 +936,20 @@ impl Inner {
             // `detached` marks the frames sourced from
             // `detached_closes` (taken, so a failed send must requeue
             // them); slot closes stay in their slots and need none.
-            let closes: Vec<(Frame, bool)> = {
-                let mut frames: Vec<(Frame, bool)> = Vec::new();
+            // `both_closed` marks a slot whose CLOSE is the answer to
+            // the peer's (Nyx review R5, PR #432): once the replay has
+            // queued it, the slot is closed from both sides and is
+            // removed — no later frame will remove it (see
+            // `end_stream` for the live-sender half of the same rule).
+            let closes: Vec<(Frame, bool, bool)> = {
+                let mut frames: Vec<(Frame, bool, bool)> = Vec::new();
                 {
                     let mut q = self
                         .detached_closes
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
                     for (id, reason) in std::mem::take(&mut *q) {
-                        frames.push((Frame::Close { id, reason }, true));
+                        frames.push((Frame::Close { id, reason }, true, false));
                     }
                 }
                 let streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
@@ -931,7 +957,11 @@ impl Inner {
                     if let Some(reason) = slot.state.pending_close
                         && sent.insert(*id)
                     {
-                        frames.push((Frame::Close { id: *id, reason }, false));
+                        frames.push((
+                            Frame::Close { id: *id, reason },
+                            false,
+                            slot.state.peer_closed,
+                        ));
                     }
                 }
                 frames
@@ -965,7 +995,7 @@ impl Inner {
                 self.bump_credit();
                 return;
             }
-            for (i, (frame, _detached)) in closes.iter().enumerate() {
+            for (i, (frame, _detached, both_closed)) in closes.iter().enumerate() {
                 if self.out.send(frame.clone()).await.is_err() {
                     // The transport died mid-flush: requeue the
                     // detached-sourced CLOSEs that did not go out
@@ -975,7 +1005,7 @@ impl Inner {
                         .detached_closes
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    for (frame, detached) in &closes[i..] {
+                    for (frame, detached, _) in &closes[i..] {
                         if *detached && let Frame::Close { id, reason } = frame {
                             q.push((*id, *reason));
                         }
@@ -983,6 +1013,14 @@ impl Inner {
                     drop(q);
                     self.finish_replay();
                     return;
+                }
+                if *both_closed {
+                    // The answering CLOSE is queued on a live
+                    // transport: the slot is closed from both sides
+                    // and comes out now (its unacked copies are moot
+                    // — the CLOSE rides behind them, as in
+                    // `end_stream`).
+                    self.remove_stream(frame.id());
                 }
             }
         }
@@ -1124,7 +1162,22 @@ impl Inner {
         // the session ends. A duplicate CLOSE is harmless: the peer's
         // CLOSE handler ignores an id it does not know, and stream ids
         // are never reused.
-        let immediate = {
+        //
+        // The one exception is a stream the peer has already closed
+        // (Nyx review R5, PR #432): this CLOSE is the *answer* to the
+        // peer's, the peer removes its slot when it lands, and no
+        // third frame will ever arrive to remove this side's. So
+        // once the answer has actually been handed to a live sender,
+        // the slot is removed here: it is closed from both sides and
+        // its unacked copies are moot — the CLOSE rides behind them
+        // on the same ordered transport, so the peer has every byte
+        // it will ever ack before it acts on the close, and the
+        // copies drop (and wipe) with the slot. If no live sender
+        // took the answer (parked, or a replay is still gated), the
+        // slot stays: the next attach's replay queues the CLOSE from
+        // `pending_close` and removes the slot then (see
+        // `replay_on_attach`).
+        let (immediate, both_closed) = {
             let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
             match streams.get_mut(&id) {
                 Some(slot) => {
@@ -1133,19 +1186,24 @@ impl Inner {
                     }
                     slot.state.local_closed = true;
                     slot.state.pending_close = Some(reason);
-                    match self.out.live_sender() {
+                    let tx = match self.out.live_sender() {
                         LiveSender::Sender(tx) => Some(tx),
                         _ => None,
-                    }
+                    };
+                    (tx, slot.state.peer_closed)
                 }
                 None => return,
             }
         };
+        let mut sent = false;
         if let Some(tx) = immediate {
             // Best-effort first delivery; `pending_close` above stays
             // set either way, so a send that landed on a stale channel
             // (or failed outright) is replayed on the next attach.
-            let _ = tx.send(Frame::Close { id, reason }).await;
+            sent = tx.send(Frame::Close { id, reason }).await.is_ok();
+        }
+        if both_closed && sent {
+            self.remove_stream(id);
         }
     }
 
@@ -1375,14 +1433,68 @@ async fn handle_frame(inner: &Arc<Inner>, frame: Frame) -> Result<(), FrameError
             Ok(())
         }
         Frame::Close { id, reason } => {
-            if let Some(slot) = inner
-                .streams
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&id)
-                && let Some(ack) = slot.ack
-            {
-                let _ = ack.send(Err(reason));
+            if inner.version == WIRE_VERSION {
+                if let Some(slot) = inner
+                    .streams
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&id)
+                    && let Some(ack) = slot.ack
+                {
+                    let _ = ack.send(Err(reason));
+                }
+                return Ok(());
+            }
+            // v2 (REQ-ARCH-006, Nyx review R5 on PR #432): a CLOSE
+            // removes the slot outright only when this side has
+            // already closed the stream itself — this CLOSE is then
+            // the answer to ours and nothing remains. A FIRST close
+            // must not remove the slot: the receiver's pump would
+            // find no slot in `end_stream`, no answering CLOSE would
+            // ever go back, and the side that closed first would
+            // keep its `local_closed` slot (and its stream id, via
+            // `alloc_id`) until teardown. Instead the first CLOSE
+            // marks the slot peer-closed and closes its inbound
+            // queue — replacing the sender drops the old one, so the
+            // pump drains the bytes already queued (the tail ahead
+            // of the CLOSE), sees EOF, and `end_stream` records and
+            // sends this side's own CLOSE behind its tail. The slot
+            // is removed once it is closed from both sides (in
+            // `end_stream` or in the replay that queues the answer).
+            enum CloseAct {
+                /// Unknown id, or a duplicate CLOSE for a slot whose
+                /// pump is already ending it: nothing to do.
+                Ignore,
+                /// Both sides closed: take the slot out.
+                Remove,
+                /// First CLOSE: peer-closed is marked and the
+                /// inbound queue is closed; the pump answers.
+                Answer,
+            }
+            let act = {
+                let mut streams = inner.streams.lock().unwrap_or_else(|p| p.into_inner());
+                match streams.get_mut(&id) {
+                    None => CloseAct::Ignore,
+                    Some(slot) => {
+                        if let Some(ack) = slot.ack.take() {
+                            let _ = ack.send(Err(reason));
+                        }
+                        if slot.state.local_closed {
+                            CloseAct::Remove
+                        } else if slot.state.peer_closed {
+                            CloseAct::Ignore
+                        } else {
+                            slot.state.peer_closed = true;
+                            let (dead_tx, dead_rx) = mpsc::channel(1);
+                            drop(dead_rx);
+                            slot.inbound = dead_tx;
+                            CloseAct::Answer
+                        }
+                    }
+                }
+            };
+            if matches!(act, CloseAct::Remove) {
+                inner.remove_stream(id);
             }
             Ok(())
         }
@@ -1955,5 +2067,267 @@ mod tests {
             "a CLOSE after the replay must go out on the live transport"
         );
         inner.fail_all();
+    }
+
+    // ---- R5 (Nyx review, PR #432): a stream closed from one side
+    // must free its slot on BOTH sides ----
+
+    async fn echo_listener() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// A CDP peer that echoes the first chunk it reads, then hangs
+    /// up: every accepted connection is one CDP-initiated close.
+    async fn close_after_echo_listener() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    if let Ok(n) = sock.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = sock.write_all(&buf[..n]).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    struct InternalPair {
+        broker: BrokerSession,
+        core: AgentCore,
+        broker_inner: Arc<Inner>,
+        agent_inner: Arc<Inner>,
+    }
+
+    async fn internal_pair(cdp: std::net::SocketAddr) -> InternalPair {
+        let (broker_io, agent_io) = tokio::io::duplex(256 * 1024);
+        let broker = spawn_broker_v2(broker_io);
+        let core = agent_core(cdp).unwrap();
+        let broker_inner = Arc::clone(&broker.inner);
+        let agent_inner = Arc::clone(&core.inner);
+        core.attach(agent_io).await;
+        InternalPair {
+            broker,
+            core,
+            broker_inner,
+            agent_inner,
+        }
+    }
+
+    fn streams_len(inner: &Inner) -> usize {
+        inner
+            .streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
+    /// Both sides' stream maps must drain to empty: a slot left on
+    /// either side is the R5 leak, whatever the close mode was.
+    async fn wait_both_maps_empty(pair: &InternalPair, what: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let b = streams_len(&pair.broker_inner);
+            let a = streams_len(&pair.agent_inner);
+            if b == 0 && a == 0 {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stream maps not empty after {what}: broker {b}, agent {a}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// REQ-ARCH-006 (Nyx review R5, PR #432): broker-initiated
+    /// closes — the normal case, kharond dropping a `MuxIo` when a
+    /// CDP client disconnects. Before the fix the broker's
+    /// `local_closed` slot was never removed (the agent removed its
+    /// slot on the first CLOSE, so no answering CLOSE ever came
+    /// back), `alloc_id` counted the leak, and the 33rd sequential
+    /// `open_stream` on the session failed `TooManyStreams`.
+    #[tokio::test]
+    async fn req_arch_006_sequential_broker_closes_do_not_leak_stream_slots() {
+        let cdp = echo_listener().await;
+        let pair = internal_pair(cdp).await;
+        for i in 0..MAX_STREAMS + 8 {
+            let mut io = pair
+                .broker
+                .open_stream()
+                .await
+                .unwrap_or_else(|e| panic!("open #{i} failed: {e}"));
+            io.write_all(b"x").await.unwrap();
+            let mut buf = [0u8; 1];
+            io.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"x");
+            drop(io);
+            wait_both_maps_empty(&pair, "a broker-initiated close").await;
+        }
+        pair.broker.shutdown();
+        pair.core.shutdown();
+    }
+
+    /// REQ-ARCH-006 (Nyx review R5, PR #432): CDP-initiated closes —
+    /// the agent's slot was the one that leaked (unbounded growth,
+    /// no cap on that side). The broker must answer the agent's
+    /// CLOSE with its own, and both maps must end empty.
+    #[tokio::test]
+    async fn req_arch_006_sequential_cdp_closes_do_not_leak_stream_slots() {
+        let cdp = close_after_echo_listener().await;
+        let pair = internal_pair(cdp).await;
+        for i in 0..MAX_STREAMS + 8 {
+            let mut io = pair
+                .broker
+                .open_stream()
+                .await
+                .unwrap_or_else(|e| panic!("open #{i} failed: {e}"));
+            io.write_all(b"bye").await.unwrap();
+            let mut buf = [0u8; 3];
+            io.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"bye");
+            // The CDP side hung up after the echo: the broker's
+            // MuxIo reads EOF once the tail has drained.
+            let mut byte = [0u8; 1];
+            let n = tokio::time::timeout(Duration::from_secs(10), io.read(&mut byte))
+                .await
+                .expect("the CDP close must reach the broker as EOF")
+                .unwrap();
+            assert_eq!(n, 0, "stream {i} must be at EOF after the CDP close");
+            drop(io);
+            wait_both_maps_empty(&pair, "a CDP-initiated close").await;
+        }
+        pair.broker.shutdown();
+        pair.core.shutdown();
+    }
+
+    /// REQ-ARCH-006 (Nyx review R5, PR #432): a broker close that
+    /// lands while parked. The slot is retained while parked (its
+    /// CLOSE is replay state), the resume replays the CLOSE, the
+    /// agent answers, and both maps end empty.
+    #[tokio::test]
+    async fn req_arch_006_broker_close_while_parked_empties_both_stream_maps() {
+        let cdp = echo_listener().await;
+        let pair = internal_pair(cdp).await;
+        let mut io = pair.broker.open_stream().await.unwrap();
+        io.write_all(b"x").await.unwrap();
+        let mut buf = [0u8; 1];
+        io.read_exact(&mut buf).await.unwrap();
+
+        pair.broker.detach_transport();
+        pair.core.detach_transport();
+        drop(io);
+        // The parked close is recorded, not lost: poll until the
+        // broker pump's `end_stream` has marked the slot.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let parked_close = {
+                let streams = pair
+                    .broker_inner
+                    .streams
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                streams
+                    .values()
+                    .any(|s| s.state.local_closed && s.state.pending_close.is_some())
+            };
+            if parked_close {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the parked close was never recorded"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(streams_len(&pair.broker_inner), 1);
+        assert_eq!(streams_len(&pair.agent_inner), 1);
+
+        let (broker_io, agent_io) = tokio::io::duplex(256 * 1024);
+        pair.broker.attach(broker_io).await;
+        pair.core.attach(agent_io).await;
+        wait_both_maps_empty(&pair, "a broker close that landed while parked").await;
+        pair.broker.shutdown();
+        pair.core.shutdown();
+    }
+
+    /// REQ-ARCH-006 (Nyx review R5, PR #432): a CDP close that lands
+    /// while parked (the R2 tail scenario, checked at the map
+    /// level): the agent records the close against its retained
+    /// tail, the resume delivers the tail then the CLOSE, the
+    /// broker answers, and both maps end empty.
+    #[tokio::test]
+    async fn req_arch_006_cdp_close_while_parked_empties_both_stream_maps() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdp = listener.local_addr().unwrap();
+        let go = Arc::new(tokio::sync::Notify::new());
+        tokio::spawn({
+            let go = Arc::clone(&go);
+            async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let go = Arc::clone(&go);
+                    tokio::spawn(async move {
+                        go.notified().await;
+                        let _ = sock.write_all(b"tail-from-chromium").await;
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            }
+        });
+        let pair = internal_pair(cdp).await;
+        let mut io = pair.broker.open_stream().await.unwrap();
+        pair.broker.detach_transport();
+        pair.core.detach_transport();
+        go.notify_one();
+        // Let the agent's copy/pump move the tail into the retained
+        // buffer and record the close while parked.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let (broker_io, agent_io) = tokio::io::duplex(256 * 1024);
+        pair.broker.attach(broker_io).await;
+        pair.core.attach(agent_io).await;
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), io.read_to_end(&mut got))
+            .await
+            .expect("read_to_end timed out")
+            .expect("the stream must end with EOF, not an error");
+        assert_eq!(got, b"tail-from-chromium");
+        drop(io);
+        wait_both_maps_empty(&pair, "a CDP close that landed while parked").await;
+        pair.broker.shutdown();
+        pair.core.shutdown();
     }
 }

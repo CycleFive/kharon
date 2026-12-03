@@ -203,11 +203,8 @@ async fn req_arch_006_overflow_while_parked_closes_that_stream_only() {
     // is still under the cap at reattach.)
     let chunk = vec![0xABu8; 16 * 1024];
     let mut sent = 0usize;
-    loop {
-        match victim.write_all(&chunk).await {
-            Ok(()) => sent += chunk.len(),
-            Err(_) => break,
-        }
+    while let Ok(()) = victim.write_all(&chunk).await {
+        sent += chunk.len();
         assert!(
             sent <= kharon_connector::REPLAY_BUFFER_BYTES
                 + kharon_connector::DUPLEX_BYTES
@@ -525,11 +522,8 @@ async fn req_arch_006_resume_while_a_pump_is_producing() {
         let collected = Arc::clone(&collected);
         async move {
             let mut buf = [0u8; 8];
-            loop {
-                match io.read_exact(&mut buf).await {
-                    Ok(_) => collected.lock().unwrap().push(u64::from_be_bytes(buf)),
-                    Err(_) => break,
-                }
+            while io.read_exact(&mut buf).await.is_ok() {
+                collected.lock().unwrap().push(u64::from_be_bytes(buf));
             }
             io
         }

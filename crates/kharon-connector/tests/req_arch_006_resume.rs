@@ -191,18 +191,34 @@ async fn req_arch_006_overflow_while_parked_closes_that_stream_only() {
 
     pair.drop_transport().await;
 
-    // Flood the victim past REPLAY_BUFFER_BYTES while parked. Writes
-    // start failing once the stream is closed for overflow; the exact
-    // failure point is the duplex draining, so just push until error
-    // or well past the cap.
+    // Flood the victim past REPLAY_BUFFER_BYTES while parked. The
+    // pump drains the stream's duplex (256 KiB) into the parked
+    // replay buffer, so the written total has to outrun both: keep
+    // writing until a write fails. A write can only fail once the
+    // pump is gone, and parked, the pump only goes away when the
+    // overflow close kills it — so the failure itself, after more
+    // than the cap has been written, is the proof the parked buffer
+    // overflowed. (A fixed write bound of cap + a little silently
+    // under-floods: the duplex absorbs the difference and the stream
+    // is still under the cap at reattach.)
     let chunk = vec![0xABu8; 16 * 1024];
     let mut sent = 0usize;
-    while sent <= kharon_connector::REPLAY_BUFFER_BYTES + 64 * 1024 {
+    loop {
         match victim.write_all(&chunk).await {
             Ok(()) => sent += chunk.len(),
             Err(_) => break,
         }
+        assert!(
+            sent <= kharon_connector::REPLAY_BUFFER_BYTES
+                + kharon_connector::DUPLEX_BYTES
+                + 64 * 1024,
+            "wrote {sent} bytes into a parked stream with no overflow close"
+        );
     }
+    assert!(
+        sent > kharon_connector::REPLAY_BUFFER_BYTES,
+        "the flood must pass the replay cap before the close: sent {sent}"
+    );
 
     pair.reattach().await;
 
@@ -328,6 +344,287 @@ async fn req_arch_006_v2_agent_downgrades_against_a_v1_only_broker() {
     );
 }
 
+/// A transport shim that, once `killed` flips, discards everything:
+/// writes report success and vanish, reads report EOF. Bytes in
+/// flight at the kill are never delivered to the peer — the core
+/// case the parked-write tests cannot reach, because they only ever
+/// write *after* a clean `detach_transport()`.
+struct Killable<S> {
+    inner: S,
+    killed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Killable<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.killed.load(std::sync::atomic::Ordering::SeqCst) {
+            // EOF: nothing filled.
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Killable<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.killed.load(std::sync::atomic::Ordering::SeqCst) {
+            // Swallowed: the peer never sees these bytes.
+            return std::task::Poll::Ready(Ok(data.len()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.killed.load(std::sync::atomic::Ordering::SeqCst) {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn req_arch_006_in_flight_bytes_discarded_by_a_kill_replay_byte_exact() {
+    let cdp = echo_server().await;
+    let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (broker_io, agent_io) = tokio::io::duplex(256 * 1024);
+    let broker = spawn_broker_v2(Killable {
+        inner: broker_io,
+        killed: Arc::clone(&killed),
+    });
+    let core = agent_core(cdp).unwrap();
+    core.attach(Killable {
+        inner: agent_io,
+        killed: Arc::clone(&killed),
+    })
+    .await;
+    let pair = Pair { broker, core };
+    let mut io = pair.broker.open_stream().await.unwrap();
+    io.write_all(b"before").await.unwrap();
+    assert_eq!(read_n(&mut io, 6).await, b"before");
+
+    // Kill the transport, then write: the frames go onto the dying
+    // transport and are discarded unread by the peer. A deterministic
+    // pattern, well past one frame, in the broker -> agent direction;
+    // its echo is the agent -> broker direction across the resume.
+    killed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut pattern = Vec::with_capacity(64 * 1024);
+    for i in 0..64 * 1024u32 {
+        pattern.extend_from_slice(&i.to_be_bytes());
+    }
+    io.write_all(&pattern).await.unwrap();
+    // Both cores notice the dead transport and park.
+    wait_for("broker parks", || !pair.broker.transport_up()).await;
+    let core2 = pair.core.clone();
+    wait_for("agent parks", move || !core2.transport_up()).await;
+    assert!(!pair.broker.is_dead() && !pair.core.is_dead());
+
+    // Resume on a clean transport: the discarded bytes were retained
+    // unacknowledged, so the replay delivers them exactly once, in
+    // order — byte-exact against the pattern, echo included.
+    pair.reattach().await;
+    let echoed = read_n(&mut io, pattern.len()).await;
+    assert_eq!(
+        echoed, pattern,
+        "the stream must be byte-exact across the kill and resume"
+    );
+}
+
+#[tokio::test]
+async fn req_arch_006_attached_stream_moves_many_replay_buffers_over_a_throttled_transport() {
+    // A tiny duplex is the throttle: a few KiB in flight at most,
+    // while the test moves >= 4 x REPLAY_BUFFER_BYTES through one
+    // attached v2 stream. While attached the sender must wait for
+    // ACK credit, never overflow-close: the healthy stream survives
+    // with every byte intact.
+    let cdp = echo_server().await;
+    let (broker_io, agent_io) = tokio::io::duplex(64 * 1024);
+    let broker = spawn_broker_v2(broker_io);
+    let core = agent_core(cdp).unwrap();
+    core.attach(agent_io).await;
+    let io = broker.open_stream().await.unwrap();
+
+    let total = 4 * kharon_connector::REPLAY_BUFFER_BYTES + 12345;
+    let mut pattern = Vec::with_capacity(total);
+    for i in 0..total {
+        pattern.push((i % 251) as u8);
+    }
+    // Split the stream: the writer floods one half while the test
+    // drains the echo on the other — neither direction may stall the
+    // other past the ACK-credit wait.
+    let (mut rd, mut wr) = tokio::io::split(io);
+    let writer = tokio::spawn({
+        let pattern = pattern.clone();
+        async move {
+            wr.write_all(&pattern).await.unwrap();
+            wr
+        }
+    });
+    let mut echoed = vec![0u8; total];
+    tokio::time::timeout(Duration::from_secs(60), rd.read_exact(&mut echoed))
+        .await
+        .expect("the attached flood stalled")
+        .unwrap();
+    assert_eq!(
+        echoed, pattern,
+        "an attached stream must not lose bytes to the replay cap"
+    );
+    assert!(!broker.is_dead(), "the session survives an attached flood");
+    let mut wr = writer.await.unwrap();
+    wr.write_all(b"alive").await.unwrap();
+    let mut buf = [0u8; 5];
+    rd.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"alive");
+}
+
+#[tokio::test]
+async fn req_arch_006_resume_while_a_pump_is_producing() {
+    // A CDP server that pushes numbered 8-byte counters for as long
+    // as the connection lives: the agent-side pump is producing
+    // across the drop and the resume, the exact race where a live
+    // frame used to overtake the replay and kill the transport.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut i: u64 = 0;
+                loop {
+                    if sock.write_all(&i.to_be_bytes()).await.is_err() {
+                        break;
+                    }
+                    i += 1;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            });
+        }
+    });
+    let pair = attached_pair(cdp).await;
+    let mut io = pair.broker.open_stream().await.unwrap();
+    let collected = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let reader = tokio::spawn({
+        let collected = Arc::clone(&collected);
+        async move {
+            let mut buf = [0u8; 8];
+            loop {
+                match io.read_exact(&mut buf).await {
+                    Ok(_) => collected.lock().unwrap().push(u64::from_be_bytes(buf)),
+                    Err(_) => break,
+                }
+            }
+            io
+        }
+    });
+    wait_for("counters flowing", || collected.lock().unwrap().len() >= 50).await;
+    pair.drop_transport().await;
+    // Resume at once, while the server (and the agent's pump) are
+    // still producing.
+    pair.reattach().await;
+    wait_for("counters resumed", || {
+        collected.lock().unwrap().len() >= 200
+    })
+    .await;
+    let got = collected.lock().unwrap().clone();
+    let expected: Vec<u64> = (0..got.len() as u64).collect();
+    assert_eq!(
+        got, expected,
+        "no lost, duplicated or reordered bytes across a resume under production"
+    );
+    assert!(
+        !pair.broker.is_dead(),
+        "a live frame racing the replay must not fail the transport"
+    );
+    reader.abort();
+}
+
+#[tokio::test]
+async fn req_arch_006_stream_closed_while_parked_delivers_its_tail_then_eof() {
+    // A recording CDP server: keeps every byte per connection and
+    // flags when the connection reaches EOF.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp = listener.local_addr().unwrap();
+    let received = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let saw_eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tokio::spawn({
+        let received = Arc::clone(&received);
+        let saw_eof = Arc::clone(&saw_eof);
+        async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let received = Arc::clone(&received);
+                let saw_eof = Arc::clone(&saw_eof);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => {
+                                saw_eof.store(true, std::sync::atomic::Ordering::SeqCst);
+                                break;
+                            }
+                            Ok(n) => received.lock().unwrap().extend_from_slice(&buf[..n]),
+                        }
+                    }
+                });
+            }
+        }
+    });
+    let pair = attached_pair(cdp).await;
+    let io = pair.broker.open_stream().await.unwrap();
+    pair.drop_transport().await;
+    // Write the tail while parked (retained, unacknowledged), then
+    // close the stream while still parked: dropping the MuxIo ends
+    // the broker side of the stream. On resume the peer must see the
+    // tail first and the CLOSE after it — a CLOSE sent first would
+    // make the agent drop the slot and reset the replayed tail.
+    let mut io = io;
+    io.write_all(b"tail-before-close").await.unwrap();
+    drop(io);
+    pair.reattach().await;
+    wait_for("the tail arrived", || {
+        received.lock().unwrap().as_slice() == b"tail-before-close"
+    })
+    .await;
+    wait_for("then the close arrived", || {
+        saw_eof.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    assert_eq!(received.lock().unwrap().as_slice(), b"tail-before-close");
+}
+
+#[tokio::test]
+async fn req_arch_006_dead_core_refuses_an_attach() {
+    let cdp = echo_server().await;
+    let pair = attached_pair(cdp).await;
+    pair.broker.shutdown();
+    assert!(pair.broker.is_dead());
+    // An attach to the dead core is refused: no transport comes up
+    // and no tasks spawn on it.
+    let (broker_io, _agent_io) = tokio::io::duplex(1024);
+    assert!(pair.broker.try_attach(broker_io).await.is_err());
+    assert!(!pair.broker.transport_up());
+}
+
 #[tokio::test]
 async fn req_arch_006_takeover_replaces_transport_not_core() {
     let cdp = echo_server().await;
@@ -343,4 +640,179 @@ async fn req_arch_006_takeover_replaces_transport_not_core() {
     assert!(pair.broker.epoch() > epoch_before);
     io.write_all(b"two").await.unwrap();
     assert_eq!(read_n(&mut io, 3).await, b"two");
+}
+
+/// A minimal v2 broker for the downgrade tests: real TLS, the real
+/// hello codecs, a fixed issued token, one reusable session core.
+/// In `drop_hello` mode it reads the hello and closes without
+/// answering — an EOF mid-hello, the network flap that must NOT be
+/// read as a v1-only broker.
+struct V2TestBroker {
+    addr: SocketAddr,
+    pin: [u8; 32],
+    sessions: Arc<std::sync::Mutex<Vec<BrokerSession>>>,
+    resumed_flags: Arc<std::sync::Mutex<Vec<bool>>>,
+    drop_hello: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn v2_test_broker() -> V2TestBroker {
+    use kharon_connector::{
+        AUTH_OK, read_client_hello_any, server_config_from_pem, write_server_hello_v2,
+    };
+    use rcgen::generate_simple_self_signed;
+    let certified = generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let pin = kharon_connector::pin_of_der(certified.cert.der());
+    let config = server_config_from_pem(
+        certified.cert.pem().as_bytes(),
+        certified.key_pair.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sessions: Arc<std::sync::Mutex<Vec<BrokerSession>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let resumed_flags = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let drop_hello = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    tokio::spawn({
+        let sessions = Arc::clone(&sessions);
+        let resumed_flags = Arc::clone(&resumed_flags);
+        let drop_hello = Arc::clone(&drop_hello);
+        async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let sessions = Arc::clone(&sessions);
+                let resumed_flags = Arc::clone(&resumed_flags);
+                let drop_hello = Arc::clone(&drop_hello);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let Ok(hello) = read_client_hello_any(&mut tls).await else {
+                        return;
+                    };
+                    if drop_hello.load(std::sync::atomic::Ordering::SeqCst) {
+                        // Read the offer, answer nothing, close:
+                        // an EOF where the hello should be.
+                        return;
+                    }
+                    let issued = [7u8; kharon_connector::SESSION_TOKEN_BYTES];
+                    let resumed =
+                        hello.resume() == Some(&issued[..]) && !sessions.lock().unwrap().is_empty();
+                    resumed_flags.lock().unwrap().push(resumed);
+                    if write_server_hello_v2(&mut tls, AUTH_OK, Some(&issued), resumed)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if resumed {
+                        let session = sessions.lock().unwrap()[0].clone();
+                        session.attach(tls).await;
+                        session.closed().await;
+                    } else {
+                        let session = spawn_broker_v2(tls);
+                        sessions.lock().unwrap().push(session.clone());
+                        session.closed().await;
+                    }
+                });
+            }
+        }
+    });
+    V2TestBroker {
+        addr,
+        pin,
+        sessions,
+        resumed_flags,
+        drop_hello,
+    }
+}
+
+#[tokio::test]
+async fn req_arch_006_eof_mid_hello_does_not_downgrade_and_the_next_dial_resumes() {
+    use kharon_connector::{AgentParams, AgentV2State, Transport, run_agent_v2};
+    use zeroize::Zeroizing;
+    let cdp = echo_server().await;
+    let broker = v2_test_broker().await;
+    let params = AgentParams {
+        transport: Transport::Tls {
+            broker: broker.addr,
+            host: None,
+        },
+        server_name: "127.0.0.1".into(),
+        pin: broker.pin,
+        agent_id: "assistant".into(),
+        token: Zeroizing::new("test-token".to_owned()),
+        cdp,
+        devtools: None,
+        proxy: None,
+        proxy_creds: None,
+        outer_roots: None,
+    };
+    // 1. A normal v2 session, then a transport drop: the core parks.
+    let first = tokio::spawn({
+        let params = params.clone();
+        async move {
+            let mut state = AgentV2State::default();
+            let r = run_agent_v2(&params, &mut state, &mut || {}).await;
+            (state, r)
+        }
+    });
+    wait_for("broker session up", || {
+        broker
+            .sessions
+            .lock()
+            .unwrap()
+            .first()
+            .is_some_and(|s| s.transport_up())
+    })
+    .await;
+    let session = broker.sessions.lock().unwrap()[0].clone();
+    let mut io = session.open_stream().await.unwrap();
+    io.write_all(b"one").await.unwrap();
+    assert_eq!(read_n(&mut io, 3).await, b"one");
+    session.detach_transport();
+    let (mut state, _) = tokio::time::timeout(Duration::from_secs(10), first)
+        .await
+        .expect("the agent noticed the drop")
+        .unwrap();
+    assert!(state.has_parked_core(), "the drop parked the agent core");
+
+    // 2. The next dial meets an EOF mid-hello (the broker reads the
+    // offer and closes): an ordinary failed dial. No downgrade, and
+    // the parked core and token survive it.
+    broker
+        .drop_hello
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = run_agent_v2(&params, &mut state, &mut || {}).await;
+    assert!(result.is_err(), "the EOF dial fails, as a dial");
+    assert_eq!(
+        state.offered_version(),
+        kharon_connector::WIRE_VERSION_V2,
+        "an EOF mid-hello must not stick the process to v1"
+    );
+    assert!(
+        state.has_parked_core(),
+        "an EOF mid-hello must not evict the parked core"
+    );
+
+    // 3. The dial after that still resumes the parked session.
+    broker
+        .drop_hello
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let third = tokio::spawn(async move {
+        let r = run_agent_v2(&params, &mut state, &mut || {}).await;
+        (state, r)
+    });
+    wait_for("the resume landed", || {
+        broker.resumed_flags.lock().unwrap().contains(&true) && session.transport_up()
+    })
+    .await;
+    io.write_all(b"two").await.unwrap();
+    assert_eq!(read_n(&mut io, 3).await, b"two");
+    session.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(10), third).await;
 }

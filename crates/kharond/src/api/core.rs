@@ -1660,7 +1660,15 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                         .detail_code(detail),
                     &client_ip,
                 ))?;
-                return Ok(Outcome::Fill(FillStatus::RateLimited.result()));
+                // #430: record the refusal under the caller's id (nothing
+                // was dispatched, so the id may run again) and echo it,
+                // as every other fill outcome does.
+                let mut result = FillStatus::RateLimited.result();
+                if let Some(h) = hold.as_mut() {
+                    h.settle(&result);
+                    result.request_id = Some(h.id.clone());
+                }
+                return Ok(Outcome::Fill(result));
             }
         }
         let resolved = match self.resync_if_stale(deadline).await {

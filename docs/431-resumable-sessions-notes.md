@@ -35,14 +35,22 @@ behaviour in REQ-ARCH-006 as written.
 4. **Canary posture for parked buffers.** The acceptance list asks
    for a canary-scan test with a parked buffer present. The daemon's
    canary scans check outputs (logs, audit, replies) and heap state
-   for leaked fill values. The implemented test
-   (`v2_parked_canary_is_never_reported_or_delivered_late`) parks a
-   canary payload in a broker replay buffer and asserts it appears
-   in no connector event and is never delivered to a later session
-   after grace expiry. The storage half of the posture is structural:
-   retained payloads are `Zeroizing<Vec<u8>>`, wiped on ack, overflow,
-   expiry and eviction (every drop path out of the per-stream
-   buffer), which is the property a heap scan relies on.
+   for leaked fill values. As amended in the PR #432 review round,
+   the test (`v2_parked_canary_is_never_reported_or_delivered_late`,
+   plus `v2_canary_scan_after_ack_and_after_overflow_close`) uses
+   the `memscan` helper on the test process itself: while parked,
+   the scan finds the canary (the retained `Zeroizing` copy plus the
+   plain transit copies it passed through — `send_data`'s payload,
+   the replay snapshot's `to_vec()`, the frame encoder — which
+   cannot reasonably be zeroized in place and are documented as such
+   in the test); after grace-expiry teardown it finds zero. The ACK
+   and overflow-close phases assert the same collapse after a heap
+   scrub, bounded by a small residual of unattributable copies in
+   the test process's own allocator arena, documented in the test.
+   The storage half of the posture is structural: retained payloads
+   are `Zeroizing<Vec<u8>>`, wiped on ack, overflow, expiry and
+   eviction (every drop path out of the per-stream buffer), which is
+   the property the heap scan verifies.
 
 ## Stall bound wording
 

@@ -41,7 +41,9 @@ use std::time::{Duration, Instant};
 
 use backoff::{At, Backoff, Outage, err_text, fmt_dur, is_fixed_wait, leg_line_at};
 use kharon_agent_connector::{Config, Dest, cdp_startup_line, load};
-use kharon_connector::{AgentParams, ClientError, Leg, Transport, check_once, connect_and_auth};
+use kharon_connector::{
+    AgentParams, AgentV2State, ClientError, Leg, Transport, check_once, run_agent_v2,
+};
 
 /// `sysexits.h` `EX_CONFIG`.
 const EX_CONFIG: u8 = 78;
@@ -223,23 +225,28 @@ fn leg_label(leg: Leg) -> &'static str {
     }
 }
 
-/// One connection: dial, auth, then serve. `authed_at` is set once
-/// `AUTH_OK` arrived.
+/// One connection: dial, auth (offering wire v2 and resuming the
+/// parked session while its grace window lasts, REQ-ARCH-006), then
+/// serve. `authed_at` is set once `AUTH_OK` arrived. The v2 state —
+/// session core and resume token — lives across calls in `state`.
 async fn session(
     params: &AgentParams,
+    state: &mut AgentV2State,
     outage: &mut Outage,
     authed_at: &mut Option<Instant>,
 ) -> Result<(), ClientError> {
-    let sess = connect_and_auth(params).await?;
-    outage.on_auth();
-    *authed_at = Some(Instant::now());
-    eprintln!("kharon-agent-connector: authenticated");
-    sess.serve().await
+    let mut on_auth = || {
+        outage.on_auth();
+        *authed_at = Some(Instant::now());
+        eprintln!("kharon-agent-connector: authenticated");
+    };
+    run_agent_v2(params, state, &mut on_auth).await
 }
 
 async fn run_until_signal(params: AgentParams, at: At) {
     let mut backoff = Backoff::default();
     let mut outage = Outage::default();
+    let mut state = AgentV2State::default();
     let mut rng = rand::thread_rng();
     loop {
         let mut authed_at = None;
@@ -248,7 +255,7 @@ async fn run_until_signal(params: AgentParams, at: At) {
                 eprintln!("kharon-agent-connector: shutting down");
                 return;
             }
-            r = session(&params, &mut outage, &mut authed_at) => r,
+            r = session(&params, &mut state, &mut outage, &mut authed_at) => r,
         };
         let lived = authed_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(10));
         // Anything that ends without an authenticated session counts toward

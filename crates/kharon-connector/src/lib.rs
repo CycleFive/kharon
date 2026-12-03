@@ -42,6 +42,79 @@
 //! again. A new authenticated session for the same agent replaces the
 //! previous one; streams on the old session fail.
 //!
+//! # Wire version 2 (REQ-ARCH-006)
+//!
+//! v2 makes a session resumable across a transport drop. The session
+//! core — stream ids, per-stream byte counters, replay buffers, and on
+//! the agent its loopback connections — is split from the transport
+//! (reader/writer/ping tasks), which detaches on a drop and can
+//! reattach.
+//!
+//! - **Negotiation.** The client hello's version byte is the offer;
+//!   the broker dispatches on it before parsing the body
+//!   ([`read_client_hello_any`]) and selects v1 or v2. Both are
+//!   accepted concurrently until v1 is formally dropped. A v2 agent
+//!   answered by a v1-only broker with a v1-shaped `AUTH_PROTOCOL`
+//!   refusal retries as v1: that refusal, inside the pinned inner
+//!   TLS, is the only downgrade signal — an EOF, timeout or reset
+//!   before the hello is an ordinary failed dial that keeps the
+//!   parked core and token. The downgrade loses
+//!   resumability only — the pin and the credential check are
+//!   version-independent. The WebSocket subprotocol stays
+//!   [`WS_SUBPROTOCOL`]: it versions the outer binding, not the wire.
+//! - **Auth.** The v2 client hello is the v1 record plus `u16be`
+//!   resume length and an opaque resume token (0 = none). The v2
+//!   server hello on [`AUTH_OK`] is `KHCN`, version, status, flags
+//!   (bit 0: this attach resumed a parked session), `u16be` token
+//!   length, and a fresh session token of [`SESSION_TOKEN_BYTES`]
+//!   bytes. The token is single-use and rotates on every resume; the
+//!   broker stores only its hash. It never authenticates by itself:
+//!   the full credential check runs first on every attach, and a
+//!   wrong or expired token starts a normal new session.
+//! - **Frames.** DATA carries a `u64be` cumulative byte offset after
+//!   the length (a 17-byte header), so a gap or overlap at a
+//!   drop boundary is detectable instead of silently corrupting the
+//!   stream. [`FRAME_ACK`] (payload `u64be`) acknowledges the highest
+//!   contiguous byte received on a stream; a receiver ACKs when its
+//!   inbound queue drains or every [`ACK_COALESCE_BYTES`] arrive.
+//!   Each side retains unacknowledged frames per stream in a
+//!   byte-denominated, zeroizing buffer capped at
+//!   [`REPLAY_BUFFER_BYTES`]. While a transport is attached the
+//!   sender waits for ACK credit rather than closing; overflow
+//!   closes that stream only, with [`CLOSE_REPLAY_OVERFLOW`], in the
+//!   parked case. On a
+//!   resume both sides replay their unacknowledged suffix; duplicates
+//!   (whose ACK was lost) are dropped by offset.
+//! - **Close idempotence.** A stream's CLOSE is replay state, re-sent
+//!   on every attach until the peer's answering CLOSE lands — but the
+//!   answer itself is not: a side removes its slot once its answering
+//!   CLOSE has been handed to a sender, and a dying transport can
+//!   lose exactly that write. So on v2 a CLOSE for an unknown stream
+//!   id is answered statelessly with [`CLOSE_GONE`], which is itself
+//!   never answered: the closer's replayed CLOSE gets its answer on
+//!   the next attach, its `local_closed` slot is removed by the
+//!   `CLOSE_GONE`, and no slot leaks however many drops lose the
+//!   answer (Nyx review R7, PR #432).
+//! - **Parking and grace.** A drop parks the core for
+//!   [`GRACE_WINDOW`] (30 s) from the broker's detection of the drop.
+//!   Detection is bounded by [`IDLE_TIMEOUT`], so the real stall bound
+//!   is detection + grace — about 90 s + 30 s today (~20 s + 30 s once
+//!   #430 lands). Request and fill
+//!   deadlines are **not** paused by parking. On expiry the parked
+//!   session is torn down exactly as a v1 session is on transport
+//!   death, and its unacknowledged bytes are discarded, never
+//!   delivered late: a command already delivered whose reply was
+//!   stranded stays an unknown outcome (that is #430 layer 2's job,
+//!   and the safety argument for this layer). A parked session reads
+//!   as absent to new streams. A non-resuming attach (a `--check`
+//!   probe included), an owner disconnect, or the session
+//!   credential's own expiry destroys parked state at once — the
+//!   effective grace is `min(GRACE_WINDOW, time to expiry)`
+//!   (REQ-OAU-009). A resume against a still-live session is a
+//!   takeover of its core; a resume is not a replacement and emits
+//!   neither a detach nor a `connector_replaced` record, and the
+//!   session's identity and "session since" survive it.
+//!
 //! # Transport: WebSocket
 //!
 //! The same inner stack (pinned TLS, auth record, frames) can run inside a
@@ -78,16 +151,25 @@ mod proxy;
 mod tls;
 mod ws;
 
-pub use auth::{read_client_hello, read_server_hello, write_client_hello, write_server_hello};
+pub use auth::{
+    AnyClientHello, ClientHelloV2, HelloFailure, ServerHelloV2, read_client_hello,
+    read_client_hello_any, read_client_hello_any_reporting, read_server_hello,
+    read_server_hello_v2, write_client_hello, write_client_hello_v2, write_server_hello,
+    write_server_hello_v2,
+};
 pub use client::{
-    AgentParams, AuthedSession, Leg, Transport, check_once, connect_and_auth, run_agent_once,
+    AgentParams, AgentV2State, AuthedSession, Leg, Transport, check_once, connect_and_auth,
+    run_agent_once, run_agent_v2,
 };
 pub use devtools::{
     DevToolsEndpoint, DiscoverError, DiscoverSource, default_hermes_home, hermes_ephemeral_root,
     parse_devtools_active_port, read_devtools_active_port, resolve_devtools,
 };
-pub use frame::{Frame, encode_frame};
-pub use mux::{BrokerSession, MuxIo, OpenError, serve_agent, spawn_broker};
+pub use frame::{Frame, encode_frame, encode_frame_v2};
+pub use mux::{
+    AgentCore, BrokerSession, MuxIo, OpenError, StateChange, agent_core, agent_core_discovering,
+    serve_agent, spawn_broker, spawn_broker_v2,
+};
 pub use proxy::{connect_http_proxy, proxy_creds_line};
 pub use tls::{
     CertSha256, TlsMaterialError, TlsVersions, connect_pinned, connect_pinned_stream, pin_of_der,
@@ -208,6 +290,10 @@ fn upgrade_text(status: u16) -> String {
 pub const MAGIC: &[u8; 4] = b"KHCN";
 /// Bump when an auth body or frame stops being readable as v1.
 pub const WIRE_VERSION: u8 = 1;
+/// Wire v2 (REQ-ARCH-006): resumable sessions. The client hello's version
+/// byte is the offer; the broker dispatches on it before parsing the body
+/// and selects v1 or v2. v1 remains accepted until formally dropped.
+pub const WIRE_VERSION_V2: u8 = 2;
 
 /// Largest auth body (length prefix not included).
 pub const AUTH_MAX: usize = 1024;
@@ -236,10 +322,40 @@ pub const FRAME_DATA: u8 = 2;
 pub const FRAME_CLOSE: u8 = 3;
 pub const FRAME_PING: u8 = 4;
 pub const FRAME_PONG: u8 = 5;
+/// v2 only: payload is a `u64be`, the highest contiguous byte the sender
+/// of the ACK has received on that stream (REQ-ARCH-006).
+pub const FRAME_ACK: u8 = 6;
 
 pub const CLOSE_NORMAL: u8 = 0;
 pub const CLOSE_DIAL_FAILED: u8 = 1;
 pub const CLOSE_RESET: u8 = 2;
+/// v2 only: the stream's replay buffer overflowed; that stream alone
+/// closes (REQ-ARCH-006).
+pub const CLOSE_REPLAY_OVERFLOW: u8 = 3;
+/// v2 only: the sender has no stream slot for the id a CLOSE named —
+/// the stateless answer to a CLOSE whose own answering CLOSE was lost
+/// in a transport drop (REQ-ARCH-006, Nyx review R7 on PR #432). It is
+/// itself never answered: a `CLOSE_GONE` for an unknown id is ignored,
+/// a slot that already closed its side is removed by it, and an open
+/// slot treats it as a first CLOSE.
+pub const CLOSE_GONE: u8 = 4;
+
+/// How long a dropped v2 session core is parked for a resume, from the
+/// broker's detection of the drop (REQ-ARCH-006). The real stall bound
+/// is detection + grace: detection is bounded by [`IDLE_TIMEOUT`], so
+/// today it is ~90 s + 30 s (~20 s + 30 s once #430 lands). Request
+/// and fill deadlines are *not* paused by parking.
+pub const GRACE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+/// Per-stream cap on retained, unacknowledged bytes in a v2 replay
+/// buffer (REQ-ARCH-006). Byte-denominated, not frame-counted.
+pub const REPLAY_BUFFER_BYTES: usize = 256 * 1024;
+/// A receiver ACKs a v2 stream when its inbound queue drains or this
+/// many bytes have arrived since the last ACK, whichever comes first.
+pub const ACK_COALESCE_BYTES: u64 = 64 * 1024;
+/// Length of the opaque session token a v2 server hello issues.
+pub const SESSION_TOKEN_BYTES: usize = 32;
+/// Largest resume token a v2 client hello may present.
+pub const RESUME_TOKEN_MAX: usize = 64;
 
 /// Duplex buffer between a CDP byte stream and the frame pump.
 ///

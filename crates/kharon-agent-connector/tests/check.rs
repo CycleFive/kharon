@@ -10,8 +10,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use kharon_connector::{
-    AUTH_OK, TlsVersions, WS_SUBPROTOCOL, WsByteStream, pin_of_der, read_client_hello,
-    server_config_from_pem, server_config_from_pem_with, write_server_hello, ws_config,
+    AUTH_OK, AUTH_PROTOCOL, TlsVersions, WS_SUBPROTOCOL, WsByteStream, pin_of_der,
+    read_client_hello, server_config_from_pem, server_config_from_pem_with, write_server_hello,
+    ws_config,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedKey, IsCa, KeyPair, generate_simple_self_signed,
@@ -112,6 +113,12 @@ async fn run_check_with(
                     return;
                 };
                 let Ok(hello) = read_client_hello(&mut s).await else {
+                    // Not a v1 hello: answer a v1-shaped `AUTH_PROTOCOL`
+                    // before closing, as a real v1 broker does. That
+                    // refusal is the v2 agent's only downgrade signal
+                    // (REQ-ARCH-006); a bare close is an ordinary failed
+                    // dial and the agent keeps offering v2.
+                    let _ = write_server_hello(&mut s, AUTH_PROTOCOL).await;
                     return;
                 };
                 if hello.token.as_str() == TOKEN {

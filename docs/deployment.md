@@ -713,6 +713,10 @@ connector: refused 37 websocket connections in the last 60s (budget 12, protocol
 (nothing read for 20 seconds), `read error`, `write error`, `closed by
 peer`, `protocol error`, `stream error`, `replaced` (a new session for
 the same agent took over), `broker_stopping` or `credential_expired`.
+On wire v2 a drop parks the session for 30 seconds so it can resume,
+and nothing is logged unless it does not come back: then the line says
+`end=grace_expired after idle timeout` (or whichever reason ended the
+last transport).
 
 The last line appears at most once a minute, plus once at shutdown for
 the last partial minute, and only when something was refused. A refusal on the WebSocket path is counted, never logged

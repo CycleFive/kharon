@@ -36,7 +36,7 @@ So Duet needs two paths: one to kharon's /mcp, and one to this host's CDP. The s
 
 ## Network
 
-- **Out:** TCP 443 to kharon.twkr.io for the WebSocket (subprotocol kharon-connector.v1). Mux pings every 20 s keep it alive through Cloudflare. **\[repo\]**
+- **Out:** TCP 443 to kharon.twkr.io for the WebSocket (subprotocol kharon-connector.v1). Mux pings every 5 s keep it alive through Cloudflare, and a path silent for 20 s is dropped (#430). **\[repo\]**
 - **Out:** HTTP and HTTPS to whatever sites Chromium signs in to. **\[inferred\]**
 - **In:** nothing. No open port, no UDP, no WireGuard, no CAP\_NET\_ADMIN. **\[repo\]** path (B)
 - **Tailnet:** not needed on the ws path. Muse's host sends the connector through a tailnet HTTP proxy; that is optional (proxy = "http://host:port", plus proxy\_creds\_file if it needs auth). **\[repo\]** and Muse in #kharon

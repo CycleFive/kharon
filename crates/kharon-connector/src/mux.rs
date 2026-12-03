@@ -1347,6 +1347,14 @@ async fn deliver_v2(
         }
         Act::Deliver(tx) => tx,
         Act::Reset => {
+            // `try_send`, not a queued send: dropping this
+            // CLOSE_RESET is acceptable here. The stream is already
+            // gone on this side, so nothing is stranded by the drop —
+            // any further frame for the id re-enters this reset path
+            // and tries again, and if the outbox is full or detached
+            // the transport is dying anyway, which closes the peer's
+            // slot with it. (Unlike an ACK, whose watermark has
+            // already advanced — those are queued reliably, above.)
             let _ = inner.out.try_send(Frame::Close {
                 id,
                 reason: CLOSE_RESET,

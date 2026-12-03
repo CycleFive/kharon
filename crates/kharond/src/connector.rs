@@ -3178,11 +3178,15 @@ mod tests {
     ///   before any shutdown, with no heap scrub, and with nothing
     ///   but that ACK processed between the two scans (a gated
     ///   relay between the pair holds the ACK for the first scan;
-    ///   Nyx review R6 on PR #432). A scrubbed teardown scan cannot
-    ///   tell zeroize from free (a freed but un-wiped `Retained`
-    ///   would scan as 0 once the scrub overwrites its chunk); a
-    ///   live A/B scan can: the count must drop by the retained
-    ///   copy while every task is still running.
+    ///   Nyx review R6 on PR #432). What this catches is a copy
+    ///   that SURVIVES the ACK (still retained, e.g. under a
+    ///   `mem::forget` mutation of the ACK handler, the count does
+    ///   not drop). What it does NOT catch is a copy that is freed
+    ///   without being wiped: Nyx verified (review R6, PR #432)
+    ///   that a plain `drop(raw)` mutation of the retained payload
+    ///   passes this scan in her runs, so no claim is made here
+    ///   that the freed chunk was wiped before the free — the wipe
+    ///   rests on the payload's `Zeroizing` type, not on this test.
     /// - The overflow phase stays teardown-based (scan after the
     ///   runtime drops, scrubbed, residual bound): the overflow
     ///   close's claim is that no copy SURVIVES the close, which is

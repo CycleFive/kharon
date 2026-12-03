@@ -86,38 +86,114 @@ pub enum OpenError {
     TooManyStreams,
 }
 
-/// The current transport's outbox. Detached (v2 parking) is a state,
-/// not a closed channel: sends fail fast and the caller retains the
-/// frame in the replay buffer instead.
+/// The current transport's outbox, plus the v2 replay gate.
+/// Detached (v2 parking) is a state, not a closed channel: sends fail
+/// fast and the caller retains the frame in the replay buffer instead.
+///
+/// The sender and the `replaying` flag live under ONE lock, and the
+/// live path ([`Inner::send_data`]) captures its sender in the same
+/// read that checks the gate. That is load-bearing: with the gate and
+/// the sender read separately, a pump could pass the gate on the old
+/// transport, an attach could install the new transport underneath
+/// it, and the pump's frame would land on the new transport ahead of
+/// that attach's replay — the peer then sees an offset above its
+/// `recv_next` and fails the transport with a protocol error. With
+/// one lock, a sender captured before an attach points at the old
+/// (detached) channel, whose send simply fails (the frame is already
+/// retained), and a sender asked for during a replay is refused
+/// until the replay has been queued.
 #[derive(Clone)]
 struct Outbox {
-    tx: Arc<Mutex<Option<mpsc::Sender<Frame>>>>,
+    state: Arc<Mutex<OutboxState>>,
+}
+
+struct OutboxState {
+    tx: Option<mpsc::Sender<Frame>>,
+    /// A replay is being queued onto a freshly attached transport.
+    /// While set, the live path does not take a sender: a live frame
+    /// must never overtake the older retained frames the replay is
+    /// flushing.
+    replaying: bool,
+}
+
+/// What the live path sees when it asks [`Outbox`] for a sender.
+enum LiveSender {
+    /// Not replaying, attached: send on exactly this sender.
+    Sender(mpsc::Sender<Frame>),
+    /// A replay is being queued: wait, then ask again.
+    Replaying,
+    /// No transport: the frame stays in the replay buffer.
+    Detached,
 }
 
 impl Outbox {
     fn new() -> Self {
         Self {
-            tx: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(OutboxState {
+                tx: None,
+                replaying: false,
+            })),
         }
     }
 
-    fn attach(&self, tx: mpsc::Sender<Frame>) {
-        *self.tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+    /// Install a transport's sender and its replay gate together:
+    /// a v2 attach gates live sends until its replay is queued, a
+    /// v1 attach never gates.
+    fn attach(&self, tx: mpsc::Sender<Frame>, replaying: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.tx = Some(tx);
+        state.replaying = replaying;
     }
 
     fn detach(&self) {
-        *self.tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.tx = None;
+        // No transport means no replay can still be flushing onto
+        // one: a gate waiter re-checks as detached (its frame is
+        // retained) instead of waiting for a replay that is gone.
+        // The replay owner still calls `finish_replay` on its way
+        // out; clearing twice is harmless.
+        state.replaying = false;
     }
 
     fn is_attached(&self) -> bool {
-        self.tx.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .tx
+            .is_some()
+    }
+
+    /// The live path's gate and sender as a single read (see the
+    /// type comment): the returned sender is the transport that was
+    /// current *while the gate was open*, never a later attach's.
+    fn live_sender(&self) -> LiveSender {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.replaying {
+            return LiveSender::Replaying;
+        }
+        match &state.tx {
+            Some(tx) => LiveSender::Sender(tx.clone()),
+            None => LiveSender::Detached,
+        }
+    }
+
+    /// End a replay: live sends may take the transport's sender
+    /// again. The caller bumps the credit generation so gate waiters
+    /// re-check.
+    fn finish_replay(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replaying = false;
     }
 
     async fn send(&self, frame: Frame) -> Result<(), ()> {
         let tx = self
-            .tx
+            .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .tx
             .clone()
             .ok_or(())?;
         tx.send(frame).await.map_err(|_| ())
@@ -125,9 +201,10 @@ impl Outbox {
 
     fn try_send(&self, frame: Frame) -> Result<(), ()> {
         let tx = self
-            .tx
+            .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .tx
             .clone()
             .ok_or(())?;
         tx.try_send(frame).map_err(|_| ())
@@ -509,12 +586,6 @@ struct Inner {
     /// own replay).
     detached_closes: Mutex<Vec<(u32, u8)>>,
     role_cdp: Option<CdpTarget>,
-    /// A replay is being queued onto a freshly attached transport.
-    /// While set, `send_data` retains new frames but does not hand
-    /// them to the transport: a live frame must never overtake the
-    /// older retained frames the replay is flushing, or the peer sees
-    /// a gap and fails the transport.
-    replaying: AtomicBool,
     /// Generation counter bumped when a `send_data` waiter should
     /// re-check its stream: ACK credit arrived, the replay finished,
     /// the transport detached, or the core died. A `watch` (not a
@@ -650,16 +721,14 @@ impl Inner {
         if self.dead_flag.load(Ordering::Acquire) {
             return Err(stream);
         }
-        // Gate live sends before the new outbox exists: until
-        // `replay_on_attach` has queued the retained suffix, pumps
-        // retain but do not transmit (see `replaying`).
-        if self.version == WIRE_VERSION_V2 {
-            self.replaying.store(true, Ordering::SeqCst);
-        }
         self.detach_transport();
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let (out_tx, out_rx) = mpsc::channel(OUTBOX_QUEUE);
-        self.out.attach(out_tx);
+        // The new sender and (on v2) its replay gate are installed
+        // together, under the outbox's one lock: until
+        // `replay_on_attach` has queued the retained suffix, pumps
+        // retain but take no sender (see `Outbox`).
+        self.out.attach(out_tx, self.version == WIRE_VERSION_V2);
         let ping_tx = self.out.clone();
         let ping = tokio::spawn(async move {
             let mut tick = tokio::time::interval(PING_INTERVAL);
@@ -727,7 +796,7 @@ impl Inner {
     /// End a replay: live sends may use the transport again, and
     /// credit waiters re-check.
     fn finish_replay(&self) {
-        self.replaying.store(false, Ordering::SeqCst);
+        self.out.finish_replay();
         self.bump_credit();
     }
 
@@ -883,34 +952,44 @@ impl Inner {
                 Outcome::Retained(offset) => break offset,
             }
         };
-        // While a replay is being queued onto a fresh transport this
-        // frame must not overtake it: wait for the replay to finish.
-        // The frame is retained either way; if it was part of the
-        // replay snapshot the peer drops the second copy by offset,
-        // and if the transport died meanwhile it replays next attach.
-        while self.replaying.load(Ordering::SeqCst) {
-            if self.dead_flag.load(Ordering::Acquire) {
-                return Err(());
-            }
+        // Take the sender and check the replay gate as ONE read
+        // (`Outbox::live_sender`): while a replay is being queued
+        // onto a fresh transport this frame must not overtake it, so
+        // it waits for the replay to finish; a sender captured before
+        // an attach belongs to the old transport, and its send fails
+        // once that transport is detached. The frame is retained
+        // either way; if it was part of the replay snapshot the peer
+        // drops the second copy by offset, and if the transport died
+        // meanwhile it replays next attach. Detached, there is
+        // nothing to send on: the retained frame waits for the next
+        // attach's replay.
+        loop {
             let seen = self.credit_gen();
-            if !self.replaying.load(Ordering::SeqCst) {
-                break;
+            match self.out.live_sender() {
+                LiveSender::Sender(tx) => {
+                    // Backpressure like v1 while attached. A detach
+                    // racing this send fails it; the frame is
+                    // retained and replays later.
+                    let _ = tx
+                        .send(Frame::Data2 {
+                            id,
+                            offset,
+                            payload,
+                        })
+                        .await;
+                    return Ok(());
+                }
+                LiveSender::Detached => return Ok(()),
+                LiveSender::Replaying => {
+                    if self.dead_flag.load(Ordering::Acquire) {
+                        return Err(());
+                    }
+                    // Woken by the end of the replay, a detach, an
+                    // ACK, or teardown; the loop re-checks.
+                    self.wait_credit_change(seen).await;
+                }
             }
-            self.wait_credit_change(seen).await;
         }
-        if self.out.is_attached() {
-            // Backpressure like v1 while attached. A detach racing this
-            // send fails it; the frame is retained and replays later.
-            let _ = self
-                .out
-                .send(Frame::Data2 {
-                    id,
-                    offset,
-                    payload,
-                })
-                .await;
-        }
-        Ok(())
     }
 
     /// This side ends a stream from the pump (local EOF). The slot
@@ -924,8 +1003,12 @@ impl Inner {
         }
         // The CLOSE goes out at once only when nothing of this stream
         // can still be replayed ahead of it: attached and not mid-
-        // replay. Otherwise it is parked in `pending_close`, behind
-        // the stream's retained frames, for the next attach's replay.
+        // replay, decided by the same single sender capture the live
+        // data path uses (a CLOSE that took a later attach's sender
+        // could overtake that attach's replayed tail exactly like a
+        // data frame). Otherwise it is parked in `pending_close`,
+        // behind the stream's retained frames, for the next attach's
+        // replay.
         let immediate = {
             let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
             match streams.get_mut(&id) {
@@ -934,17 +1017,20 @@ impl Inner {
                         return;
                     }
                     slot.state.local_closed = true;
-                    if self.out.is_attached() && !self.replaying.load(Ordering::SeqCst) {
-                        true
-                    } else {
-                        slot.state.pending_close = Some(reason);
-                        false
+                    match self.out.live_sender() {
+                        LiveSender::Sender(tx) => Some(tx),
+                        _ => {
+                            slot.state.pending_close = Some(reason);
+                            None
+                        }
                     }
                 }
                 None => return,
             }
         };
-        if immediate && self.out.send(Frame::Close { id, reason }).await.is_err() {
+        if let Some(tx) = immediate
+            && tx.send(Frame::Close { id, reason }).await.is_err()
+        {
             // The transport died under the send: park the CLOSE
             // behind the replay like a parked close.
             let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
@@ -1053,7 +1139,6 @@ fn make_inner_v(role: Role, version: u8) -> Arc<Inner> {
         transport_tasks: Mutex::new(Vec::new()),
         detached_closes: Mutex::new(Vec::new()),
         role_cdp: cdp,
-        replaying: AtomicBool::new(false),
         credit_tx,
         credit_rx,
         arc: Mutex::new(Some(weak.clone())),
@@ -1442,4 +1527,117 @@ async fn pump(
         }
     }
     inner.end_stream(id, CLOSE_NORMAL).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// REQ-ARCH-006 (Duet review, PR #432): the replay gate and the
+    /// sender are a single read. A pump held between the gate and the
+    /// send — it captured its sender, then an attach landed — sends
+    /// on the OLD transport only: nothing of its frame reaches the
+    /// new transport, where the replay must go first, and a live ask
+    /// during the replay is refused a sender until the replay has
+    /// been queued.
+    #[tokio::test]
+    async fn outbox_sender_captured_before_an_attach_never_lands_on_the_new_transport() {
+        let out = Outbox::new();
+        let (old_tx, mut old_rx) = mpsc::channel(8);
+        out.attach(old_tx, false);
+        // The pump passes the gate and captures its sender.
+        let LiveSender::Sender(pump_tx) = out.live_sender() else {
+            panic!("attached and not replaying: a sender");
+        };
+        // An attach lands across the held gate: new sender and the
+        // replay gate installed together.
+        let (new_tx, mut new_rx) = mpsc::channel(8);
+        out.attach(new_tx, true);
+        // The held pump now sends: it can only reach the old channel
+        // (in production that channel's receiver is dropped by the
+        // detach and the send fails; the frame is already retained).
+        pump_tx.send(Frame::Ping).await.unwrap();
+        assert_eq!(old_rx.recv().await, Some(Frame::Ping));
+        assert!(
+            new_rx.try_recv().is_err(),
+            "no live frame may land on the new transport during its replay"
+        );
+        // During the replay the live path is refused a sender...
+        assert!(matches!(out.live_sender(), LiveSender::Replaying));
+        // ...while the replay itself uses the ungated send path and
+        // queues onto the new transport first.
+        out.send(Frame::Pong).await.unwrap();
+        out.finish_replay();
+        let LiveSender::Sender(live_tx) = out.live_sender() else {
+            panic!("the replay finished: a sender");
+        };
+        live_tx.send(Frame::Ping).await.unwrap();
+        // Byte order on the new transport: the replayed frame, then
+        // the live one — never the other way round.
+        assert_eq!(new_rx.recv().await, Some(Frame::Pong));
+        assert_eq!(new_rx.recv().await, Some(Frame::Ping));
+    }
+
+    /// REQ-ARCH-006 (Duet review, PR #432): end to end through
+    /// `send_data` and `replay_on_attach` — a pump producing while an
+    /// attach's replay is still gated waits, and its frame lands on
+    /// the new transport strictly behind the replayed frame, offsets
+    /// in order (the peer's stream is byte-exact).
+    #[tokio::test]
+    async fn live_send_data_waits_out_a_replay_and_lands_behind_it() {
+        let inner = make_inner_v(Role::Broker, WIRE_VERSION_V2);
+        let (inbound_tx, _inbound_rx) = mpsc::channel(STREAM_QUEUE);
+        inner
+            .streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                7,
+                Slot {
+                    inbound: inbound_tx,
+                    ack: None,
+                    state: StreamState::default(),
+                },
+            );
+        // Retained while parked: this is what the replay will flush.
+        inner.send_data(7, b"old-".to_vec()).await.unwrap();
+
+        // Attach a fresh transport; its replay gate is closed until
+        // `replay_on_attach` has queued the retained suffix.
+        let (transport, mut peer) = tokio::io::duplex(64 * 1024);
+        inner.attach_transport(transport).unwrap();
+        // The pump: a live frame produced across the attach.
+        let pump = tokio::spawn({
+            let inner = inner.self_ref();
+            async move { inner.send_data(7, b"live".to_vec()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !pump.is_finished(),
+            "a live frame must wait out the replay gate, not overtake it"
+        );
+        inner.replay_on_attach().await;
+        pump.await.unwrap().unwrap();
+
+        // The new transport's frames, in order: the replayed retained
+        // frame at offset 0, then the live frame at offset 4.
+        assert_eq!(
+            read_frame_v2(&mut peer).await.unwrap(),
+            Frame::Data2 {
+                id: 7,
+                offset: 0,
+                payload: b"old-".to_vec(),
+            }
+        );
+        assert_eq!(
+            read_frame_v2(&mut peer).await.unwrap(),
+            Frame::Data2 {
+                id: 7,
+                offset: 4,
+                payload: b"live".to_vec(),
+            }
+        );
+        inner.fail_all();
+    }
 }

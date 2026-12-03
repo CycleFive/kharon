@@ -131,14 +131,86 @@ where
     R: AsyncRead + Unpin,
 {
     let body = Zeroizing::new(read_record(reader).await?);
+    parse_client_hello_any(&body)
+}
+
+fn parse_client_hello_any(body: &[u8]) -> Result<AnyClientHello, AuthError> {
     if body.len() < 5 || &body[0..4] != MAGIC {
         return Err(AuthError::Protocol);
     }
     match body[4] {
-        WIRE_VERSION => Ok(AnyClientHello::V1(parse_client_hello(&body)?)),
-        WIRE_VERSION_V2 => Ok(AnyClientHello::V2(parse_client_hello_v2(&body)?)),
+        WIRE_VERSION => Ok(AnyClientHello::V1(parse_client_hello(body)?)),
+        WIRE_VERSION_V2 => Ok(AnyClientHello::V2(parse_client_hello_v2(body)?)),
         _ => Err(AuthError::Protocol),
     }
+}
+
+/// Why [`read_client_hello_any_reporting`] could not read a hello, and
+/// what version the peer can be known to have offered. The broker
+/// answers a failed hello with an `AUTH_PROTOCOL` in the *offered*
+/// version's shape when the version is known: a v1-shaped answer is
+/// the v2 agent's downgrade signal, so it must never be sent to a
+/// peer known to have offered v2 (REQ-ARCH-006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelloFailure {
+    /// The offered version byte, when at least the magic and version
+    /// byte of the hello body arrived (a truncated body included).
+    /// `None` when nothing versioned arrived at all.
+    pub version: Option<u8>,
+}
+
+/// [`read_client_hello_any`], but a failure reports the offered
+/// version whenever it is knowable — including from a body that was
+/// cut off mid-record — so the caller can shape its refusal correctly.
+pub async fn read_client_hello_any_reporting<R>(
+    reader: &mut R,
+) -> Result<AnyClientHello, HelloFailure>
+where
+    R: AsyncRead + Unpin,
+{
+    // Read the record by accumulation, not `read_exact`: on a
+    // truncation the bytes that did arrive stay visible, and the
+    // version byte among them decides the refusal's shape.
+    let mut len_buf = [0u8; 4];
+    read_accum(reader, &mut len_buf).await.map_err(|partial| {
+        let _ = partial;
+        HelloFailure { version: None }
+    })?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > AUTH_MAX || len == 0 {
+        return Err(HelloFailure { version: None });
+    }
+    let mut body = vec![0u8; len];
+    let filled = match read_accum(reader, &mut body).await {
+        Ok(()) => len,
+        Err(partial) => partial,
+    };
+    let version = if filled >= 5 && &body[0..4] == MAGIC {
+        Some(body[4])
+    } else {
+        None
+    };
+    if filled < len {
+        return Err(HelloFailure { version });
+    }
+    let body = Zeroizing::new(body);
+    parse_client_hello_any(&body).map_err(|_| HelloFailure { version })
+}
+
+/// Fill `buf` from `reader`; on EOF or error, `Err(n)` with the
+/// number of bytes that did arrive (their contents stay in `buf`).
+async fn read_accum<R>(reader: &mut R, buf: &mut [u8]) -> Result<(), usize>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]).await {
+            Ok(0) | Err(_) => return Err(filled),
+            Ok(n) => filled += n,
+        }
+    }
+    Ok(())
 }
 
 /// Write the v2 client auth record: the v1 fields, then `u16be` resume
@@ -211,14 +283,16 @@ fn parse_client_hello_v2(body: &[u8]) -> Result<ClientHelloV2, AuthError> {
 
 /// A v2 server hello as the agent reads it. `peer_version` is the
 /// version byte the peer actually sent: a v1-only broker answers a v2
-/// hello with a v1-shaped refusal (or closes), which is the agent's
-/// downgrade signal (REQ-ARCH-006).
+/// hello with a v1-shaped `AUTH_PROTOCOL` refusal, which — and only
+/// which — is the agent's downgrade signal (REQ-ARCH-006). A close or
+/// I/O error before the hello is an ordinary failed dial.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerHelloV2 {
     pub status: u8,
     pub peer_version: u8,
-    /// The fresh session token (`AUTH_OK` only, when the peer issued one).
-    pub session_token: Option<Vec<u8>>,
+    /// The fresh session token (`AUTH_OK` only, when the peer issued
+    /// one). Zeroized on drop, like every other session-token copy.
+    pub session_token: Option<Zeroizing<Vec<u8>>>,
     /// The broker resumed the parked session this hello answers.
     pub resumed: bool,
 }
@@ -264,7 +338,7 @@ pub async fn read_server_hello_v2<R>(reader: &mut R) -> Result<ServerHelloV2, Au
 where
     R: AsyncRead + Unpin,
 {
-    let body = read_record(reader).await?;
+    let body = Zeroizing::new(read_record(reader).await?);
     if body.len() < 6 || &body[0..4] != MAGIC {
         return Err(AuthError::Protocol);
     }
@@ -305,7 +379,7 @@ where
                 session_token: if tok_len == 0 {
                     None
                 } else {
-                    Some(body[9..9 + tok_len].to_vec())
+                    Some(Zeroizing::new(body[9..9 + tok_len].to_vec()))
                 },
                 resumed,
             })
@@ -432,7 +506,10 @@ mod tests {
         let hello = read_server_hello_v2(&mut client).await.unwrap();
         assert_eq!(hello.status, AUTH_OK);
         assert_eq!(hello.peer_version, WIRE_VERSION_V2);
-        assert_eq!(hello.session_token.as_deref(), Some(&issued[..]));
+        assert_eq!(
+            hello.session_token.as_ref().map(|t| t.as_slice()),
+            Some(&issued[..])
+        );
         assert!(hello.resumed);
     }
 

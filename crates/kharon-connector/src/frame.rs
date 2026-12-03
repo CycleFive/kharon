@@ -366,9 +366,12 @@ mod tests {
 
     #[test]
     fn req_arch_006_v2_max_frame_fits_ws_write_budget() {
-        // A max-payload v2 DATA frame plus the inner-TLS record overhead
-        // (5-byte header, explicit nonce/AEAD tag: 32 bytes is a generous
-        // allowance) must stay inside one outbound WebSocket message.
+        // A max-payload v2 DATA frame is 16 401 bytes, which spans two
+        // TLS 1.3 records (16 384 bytes of plaintext each): each record
+        // adds a 5-byte header, the 1-byte inner content type and the
+        // 16-byte AEAD tag — 22 bytes per record, ~44 bytes in all.
+        // Frame plus that overhead must stay inside one outbound
+        // WebSocket message.
         let frame = Frame::Data2 {
             id: 1,
             offset: 0,
@@ -377,7 +380,7 @@ mod tests {
         let bytes = encode_frame_v2(&frame).unwrap();
         assert_eq!(bytes.len(), DATA_HEADER_V2 + MAX_PAYLOAD);
         assert!(
-            bytes.len() + 32 <= crate::MAX_WS_WRITE,
+            bytes.len() + 44 <= crate::MAX_WS_WRITE,
             "v2 max frame {} + TLS overhead exceeds MAX_WS_WRITE {}",
             bytes.len(),
             crate::MAX_WS_WRITE

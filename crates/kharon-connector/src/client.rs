@@ -168,8 +168,9 @@ enum AuthMode {
 }
 
 /// How a dial can fail: a client error, or the discovery that the
-/// broker is v1-only (it answered a v2 hello with a v1-shaped refusal
-/// or closed), which is the v2 caller's cue to retry as v1.
+/// broker is v1-only (it answered a v2 hello with a v1-shaped
+/// `AUTH_PROTOCOL` refusal), which is the v2 caller's cue to retry
+/// as v1.
 enum FinishError {
     Client(ClientError),
     Downgrade,
@@ -191,6 +192,12 @@ pub struct AgentV2State {
     core: Option<AgentCore>,
     token: Option<Zeroizing<Vec<u8>>>,
     parked_since: Option<std::time::Instant>,
+    /// The parked core's grace timer: fires at [`GRACE_WINDOW`] from
+    /// the park and shuts the core down, whether or not another dial
+    /// happens first. Cancelled (flag + abort) when the core resumes
+    /// or is discarded.
+    park_timer: Option<tokio::task::JoinHandle<()>>,
+    park_timer_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for AgentV2State {
@@ -200,6 +207,8 @@ impl Default for AgentV2State {
             core: None,
             token: None,
             parked_since: None,
+            park_timer: None,
+            park_timer_cancel: None,
         }
     }
 }
@@ -213,6 +222,48 @@ impl AgentV2State {
     /// Whether a session core is parked, waiting out its grace window.
     pub fn has_parked_core(&self) -> bool {
         self.core.is_some() && self.parked_since.is_some()
+    }
+
+    /// Start the grace timer for the just-parked core: at `window`
+    /// from now the core is shut down in place — its loopback CDP
+    /// connections and retained bytes do not outlive the window just
+    /// because no redial happened to notice (REQ-ARCH-006: the agent
+    /// keeps its core for [`GRACE_WINDOW`] from *its* detection).
+    fn start_park_timer(&mut self, window: Duration) {
+        self.cancel_park_timer();
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        self.park_timer = Some(tokio::spawn(async move {
+            tokio::time::sleep(window).await;
+            if !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                core.shutdown();
+            }
+        }));
+        self.park_timer_cancel = Some(cancel);
+    }
+
+    /// Cancel the grace timer (the core resumed or was discarded).
+    fn cancel_park_timer(&mut self) {
+        if let Some(flag) = self.park_timer_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(timer) = self.park_timer.take() {
+            timer.abort();
+        }
+    }
+
+    /// Discard the parked core and token (grace ran out, the core
+    /// died, or a downgrade made them useless).
+    fn discard_core(&mut self) {
+        self.cancel_park_timer();
+        if let Some(core) = self.core.take() {
+            core.shutdown();
+        }
+        self.token = None;
+        self.parked_since = None;
     }
 }
 
@@ -239,15 +290,14 @@ pub async fn run_agent_v2(
         on_auth();
         return session.serve().await;
     }
-    // Agent-side grace: a core parked longer than the window is dead
-    // weight — the broker has torn its side down by now.
+    // Agent-side grace, lazy half: a core parked longer than the
+    // window is dead weight — the broker has torn its side down by
+    // now. (The eager half is the park timer: it shuts the core down
+    // at the window even when no dial happens first.)
     if let (Some(core), Some(since)) = (&state.core, state.parked_since)
-        && since.elapsed() > GRACE_WINDOW
+        && (since.elapsed() > GRACE_WINDOW || core.is_dead())
     {
-        core.shutdown();
-        state.core = None;
-        state.token = None;
-        state.parked_since = None;
+        state.discard_core();
     }
     let resume = match (&state.core, &state.token) {
         (Some(_), Some(token)) => Some(token.as_slice().to_vec()),
@@ -256,13 +306,13 @@ pub async fn run_agent_v2(
     let session = match dial(params, &mut Vec::new(), &AuthMode::V2 { resume }).await {
         Ok(session) => session,
         Err(FinishError::Downgrade) => {
-            // v1-only broker: fresh v1 session, resumability gone.
+            // A v1-shaped `AUTH_PROTOCOL` from inside the pinned TLS:
+            // a genuinely v1-only broker. Fresh v1 session,
+            // resumability gone for the life of the process. (An EOF
+            // or I/O error never lands here — it is a `Client` error
+            // below and keeps the parked core and token.)
             state.version = WIRE_VERSION;
-            if let Some(core) = state.core.take() {
-                core.shutdown();
-            }
-            state.token = None;
-            state.parked_since = None;
+            state.discard_core();
             let session = connect_and_auth(params).await?;
             on_auth();
             return session.serve().await;
@@ -279,6 +329,11 @@ pub async fn run_agent_v2(
     state.token = session_token;
     let keep = resumed && state.core.as_ref().is_some_and(|core| !core.is_dead());
     if !keep {
+        // Core only — NOT `discard_core`: the token above was just
+        // stored from this hello and belongs to the fresh core that
+        // replaces the old one. Discarding it here would make every
+        // fresh session unresumable.
+        state.cancel_park_timer();
         if let Some(old) = state.core.take() {
             old.shutdown();
         }
@@ -289,15 +344,15 @@ pub async fn run_agent_v2(
         state.core = Some(core);
     }
     let core = state.core.as_ref().expect("core just ensured").clone();
+    state.cancel_park_timer();
     state.parked_since = None;
     core.attach(stream).await;
     core.detached_or_dead().await;
     if core.is_dead() {
-        state.core = None;
-        state.token = None;
-        state.parked_since = None;
+        state.discard_core();
     } else {
         state.parked_since = Some(std::time::Instant::now());
+        state.start_park_timer(GRACE_WINDOW);
     }
     Err(ClientError::Disconnected)
 }
@@ -671,32 +726,39 @@ where
                 .await
                 .map_err(|_| ClientError::Protocol)?;
                 read_server_hello_v2(tls).await.map_err(|e| match e {
-                    // The peer closed without a hello: how a
-                    // v1-only broker that predates the refusal
-                    // hello answers an offer it cannot parse.
+                    // The peer closed without a hello. That is an
+                    // ordinary failed dial, NOT the downgrade signal:
+                    // one network flap during the resume hello must
+                    // not stick the process to v1 or evict the parked
+                    // core this dial was trying to resume. Only a
+                    // v1-shaped `AUTH_PROTOCOL` (handled below, from
+                    // the parsed hello) downgrades.
                     crate::auth::AuthError::Eof => ClientError::Disconnected,
                     crate::auth::AuthError::Protocol => ClientError::Protocol,
                 })
             };
             let hello = match tokio::time::timeout(LEG_TIMEOUT, exchange).await {
                 Ok(Ok(hello)) => hello,
-                Ok(Err(ClientError::Disconnected)) => return Err(FinishError::Downgrade),
                 Ok(Err(e)) => return Err(e.into()),
                 Err(_) => return Err(ClientError::Protocol.into()),
             };
             if hello.peer_version == WIRE_VERSION {
                 // A v1-shaped answer to a v2 offer: a v1-only broker.
                 // A refusal is a refusal in either version, though —
-                // only the protocol answer means "I don't speak v2".
+                // only the `AUTH_PROTOCOL` answer means "I don't
+                // speak v2", and only it downgrades.
                 if hello.status == AUTH_UNAUTHORIZED {
                     return Err(ClientError::Unauthorized.into());
                 }
-                return Err(FinishError::Downgrade);
+                if hello.status == crate::AUTH_PROTOCOL {
+                    return Err(FinishError::Downgrade);
+                }
+                return Err(ClientError::Protocol.into());
             }
             match hello.status {
                 AUTH_OK => Ok(AuthInfo {
                     wire_version: WIRE_VERSION_V2,
-                    session_token: hello.session_token.map(Zeroizing::new),
+                    session_token: hello.session_token,
                     resumed: hello.resumed,
                 }),
                 AUTH_UNAUTHORIZED => Err(ClientError::Unauthorized.into()),
@@ -717,6 +779,44 @@ mod tests {
         assert_eq!(connect_name("2001:db8::7"), "[2001:db8::7]");
         assert_eq!(connect_name("192.0.2.7"), "192.0.2.7");
         assert_eq!(connect_name("broker.example.net"), "broker.example.net");
+    }
+
+    /// REQ-ARCH-006 item: the agent-side grace is enforced by a timer
+    /// started at the park, not lazily at the next dial: the parked
+    /// core is shut down at the window even if nothing redials.
+    #[tokio::test]
+    async fn park_timer_shuts_the_core_down_at_the_window() {
+        let cdp: SocketAddr = "127.0.0.1:9222".parse().unwrap();
+        let core = agent_core(cdp).unwrap();
+        let mut state = AgentV2State {
+            core: Some(core.clone()),
+            parked_since: Some(std::time::Instant::now()),
+            ..AgentV2State::default()
+        };
+        state.start_park_timer(Duration::from_millis(50));
+        assert!(!core.is_dead(), "the core lives inside its window");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            core.is_dead(),
+            "the timer shut the parked core down at the window"
+        );
+    }
+
+    /// A resumed core's timer is cancelled: the window of an old park
+    /// must not kill a live session.
+    #[tokio::test]
+    async fn park_timer_is_cancelled_on_resume() {
+        let cdp: SocketAddr = "127.0.0.1:9222".parse().unwrap();
+        let core = agent_core(cdp).unwrap();
+        let mut state = AgentV2State {
+            core: Some(core.clone()),
+            parked_since: Some(std::time::Instant::now()),
+            ..AgentV2State::default()
+        };
+        state.start_park_timer(Duration::from_millis(50));
+        state.cancel_park_timer();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!core.is_dead(), "a cancelled timer never fires");
     }
 
     #[tokio::test]

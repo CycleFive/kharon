@@ -54,8 +54,11 @@
 //!   the broker dispatches on it before parsing the body
 //!   ([`read_client_hello_any`]) and selects v1 or v2. Both are
 //!   accepted concurrently until v1 is formally dropped. A v2 agent
-//!   answered by a v1-only broker (a v1-shaped refusal, or a close
-//!   before the hello) retries as v1: the downgrade loses
+//!   answered by a v1-only broker with a v1-shaped `AUTH_PROTOCOL`
+//!   refusal retries as v1: that refusal, inside the pinned inner
+//!   TLS, is the only downgrade signal — an EOF, timeout or reset
+//!   before the hello is an ordinary failed dial that keeps the
+//!   parked core and token. The downgrade loses
 //!   resumability only — the pin and the credential check are
 //!   version-independent. The WebSocket subprotocol stays
 //!   [`WS_SUBPROTOCOL`]: it versions the outer binding, not the wire.
@@ -76,14 +79,17 @@
 //!   inbound queue drains or every [`ACK_COALESCE_BYTES`] arrive.
 //!   Each side retains unacknowledged frames per stream in a
 //!   byte-denominated, zeroizing buffer capped at
-//!   [`REPLAY_BUFFER_BYTES`]; overflow closes that stream only, with
-//!   [`CLOSE_REPLAY_OVERFLOW`], whether attached or parked. On a
+//!   [`REPLAY_BUFFER_BYTES`]. While a transport is attached the
+//!   sender waits for ACK credit rather than closing; overflow
+//!   closes that stream only, with [`CLOSE_REPLAY_OVERFLOW`], in the
+//!   parked case. On a
 //!   resume both sides replay their unacknowledged suffix; duplicates
 //!   (whose ACK was lost) are dropped by offset.
 //! - **Parking and grace.** A drop parks the core for
 //!   [`GRACE_WINDOW`] (30 s) from the broker's detection of the drop.
 //!   Detection is bounded by [`IDLE_TIMEOUT`], so the real stall bound
-//!   is detection + grace — about 90 s + 30 s today. Request and fill
+//!   is detection + grace — about 90 s + 30 s today (~20 s + 30 s once
+//!   #430 lands). Request and fill
 //!   deadlines are **not** paused by parking. On expiry the parked
 //!   session is torn down exactly as a v1 session is on transport
 //!   death, and its unacknowledged bytes are discarded, never
@@ -136,9 +142,10 @@ mod tls;
 mod ws;
 
 pub use auth::{
-    AnyClientHello, ClientHelloV2, ServerHelloV2, read_client_hello, read_client_hello_any,
-    read_server_hello, read_server_hello_v2, write_client_hello, write_client_hello_v2,
-    write_server_hello, write_server_hello_v2,
+    AnyClientHello, ClientHelloV2, HelloFailure, ServerHelloV2, read_client_hello,
+    read_client_hello_any, read_client_hello_any_reporting, read_server_hello,
+    read_server_hello_v2, write_client_hello, write_client_hello_v2, write_server_hello,
+    write_server_hello_v2,
 };
 pub use client::{
     AgentParams, AgentV2State, AuthedSession, Leg, Transport, check_once, connect_and_auth,
@@ -319,8 +326,8 @@ pub const CLOSE_REPLAY_OVERFLOW: u8 = 3;
 /// How long a dropped v2 session core is parked for a resume, from the
 /// broker's detection of the drop (REQ-ARCH-006). The real stall bound
 /// is detection + grace: detection is bounded by [`IDLE_TIMEOUT`], so
-/// today it is ~90 s + 30 s. Request and fill deadlines are *not*
-/// paused by parking.
+/// today it is ~90 s + 30 s (~20 s + 30 s once #430 lands). Request
+/// and fill deadlines are *not* paused by parking.
 pub const GRACE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 /// Per-stream cap on retained, unacknowledged bytes in a v2 replay
 /// buffer (REQ-ARCH-006). Byte-denominated, not frame-counted.

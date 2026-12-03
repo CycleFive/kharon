@@ -67,6 +67,30 @@ async fn push_echo_server(push: &'static [u8]) -> SocketAddr {
     addr
 }
 
+/// A loopback server that echoes the first chunk it reads, then
+/// hangs up: every accepted connection is one CDP-initiated close.
+async fn close_after_echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                if let Ok(n) = sock.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = sock.write_all(&buf[..n]).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
 async fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !f() {
@@ -657,6 +681,59 @@ async fn req_arch_006_cdp_close_while_parked_delivers_its_tail_then_eof() {
         got, b"tail-from-chromium",
         "all 18 tail bytes must arrive after the resume, then EOF"
     );
+}
+
+/// REQ-ARCH-006 (Nyx review R5, PR #432): more than MAX_STREAMS
+/// sequential broker-closed streams on one v2 session all open.
+/// Before the fix the broker slot leaked on every close (the agent
+/// removed its slot on the first CLOSE, so no answering CLOSE ever
+/// came back) and the 33rd open failed `TooManyStreams`. The
+/// crate-internal half of this test — both sides' stream maps
+/// empty after every close — lives in `mux.rs`'s unit tests.
+#[tokio::test]
+async fn req_arch_006_more_than_max_streams_sequential_broker_closes_all_open() {
+    let cdp = echo_server().await;
+    let pair = attached_pair(cdp).await;
+    for i in 0..kharon_connector::MAX_STREAMS + 8 {
+        let mut io = pair
+            .broker
+            .open_stream()
+            .await
+            .unwrap_or_else(|e| panic!("open #{i} failed: {e}"));
+        io.write_all(b"echo").await.unwrap();
+        assert_eq!(read_n(&mut io, 4).await, b"echo");
+        drop(io);
+        // Let the close handshake (CLOSE out, answering CLOSE back,
+        // both slots out) settle before the next open.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// REQ-ARCH-006 (Nyx review R5, PR #432): the CDP-closed mirror —
+/// more than MAX_STREAMS sequential streams whose CDP side hangs
+/// up after the echo all open, each ending in a clean EOF on the
+/// broker side (the agent's slot was the leaking one here).
+#[tokio::test]
+async fn req_arch_006_more_than_max_streams_sequential_cdp_closes_all_open() {
+    let cdp = close_after_echo_server().await;
+    let pair = attached_pair(cdp).await;
+    for i in 0..kharon_connector::MAX_STREAMS + 8 {
+        let mut io = pair
+            .broker
+            .open_stream()
+            .await
+            .unwrap_or_else(|e| panic!("open #{i} failed: {e}"));
+        io.write_all(b"echo").await.unwrap();
+        assert_eq!(read_n(&mut io, 4).await, b"echo");
+        let mut byte = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(10), io.read(&mut byte))
+            .await
+            .expect("the CDP close must reach the broker as EOF")
+            .unwrap();
+        assert_eq!(n, 0, "stream {i} must be at EOF after the CDP close");
+        drop(io);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]

@@ -238,7 +238,10 @@ struct StreamState {
     /// A CLOSE this side owes the peer, held until the stream's
     /// retained frames have been replayed on the next attach: a CLOSE
     /// that went out first would make the peer drop the slot, and the
-    /// replayed tail behind it would be reset and lost.
+    /// replayed tail behind it would be reset and lost. Recorded even
+    /// when the CLOSE also goes out immediately, so a send that lands
+    /// on a stale pre-attach channel is still replayed; the replay
+    /// takes it, so it is re-sent at most once per attach.
     pending_close: Option<u8>,
 }
 
@@ -1006,9 +1009,21 @@ impl Inner {
         // replay, decided by the same single sender capture the live
         // data path uses (a CLOSE that took a later attach's sender
         // could overtake that attach's replayed tail exactly like a
-        // data frame). Otherwise it is parked in `pending_close`,
-        // behind the stream's retained frames, for the next attach's
-        // replay.
+        // data frame).
+        //
+        // Either way the CLOSE is recorded in `pending_close`, behind
+        // the stream's retained frames, so the next attach's replay
+        // re-sends it (REQ-ARCH-006, Duet review on PR #432): a sender
+        // captured just before an attach can still accept the frame
+        // (`detach_transport` aborts the drive task, which drops the
+        // old receiver only when the task actually ends), so an
+        // apparently successful immediate send may have gone to the
+        // dead transport and nowhere else. Unlike a data frame, which
+        // is retained and so replays anyway, an unrecorded CLOSE would
+        // be lost outright and the peer's slot would hang open until
+        // the session ends. A duplicate CLOSE is harmless: the peer's
+        // CLOSE handler ignores an id it does not know, and stream ids
+        // are never reused.
         let immediate = {
             let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
             match streams.get_mut(&id) {
@@ -1017,26 +1032,20 @@ impl Inner {
                         return;
                     }
                     slot.state.local_closed = true;
+                    slot.state.pending_close = Some(reason);
                     match self.out.live_sender() {
                         LiveSender::Sender(tx) => Some(tx),
-                        _ => {
-                            slot.state.pending_close = Some(reason);
-                            None
-                        }
+                        _ => None,
                     }
                 }
                 None => return,
             }
         };
-        if let Some(tx) = immediate
-            && tx.send(Frame::Close { id, reason }).await.is_err()
-        {
-            // The transport died under the send: park the CLOSE
-            // behind the replay like a parked close.
-            let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(slot) = streams.get_mut(&id) {
-                slot.state.pending_close = Some(reason);
-            }
+        if let Some(tx) = immediate {
+            // Best-effort first delivery; `pending_close` above stays
+            // set either way, so a send that landed on a stale channel
+            // (or failed outright) is replayed on the next attach.
+            let _ = tx.send(Frame::Close { id, reason }).await;
         }
     }
 
@@ -1645,6 +1654,89 @@ mod tests {
                 offset: 4,
                 payload: b"live".to_vec(),
             }
+        );
+        inner.fail_all();
+    }
+
+    /// REQ-ARCH-006 (Duet review, PR #432): a CLOSE is replayable
+    /// state. `end_stream` on an attached transport sends it at once
+    /// AND records it in `pending_close`; the next attach's replay
+    /// re-sends it behind the stream's replayed data. Without the
+    /// record, a CLOSE whose captured sender belonged to the pre-
+    /// attach transport could report `Ok` into a channel whose
+    /// receiver only drops when the aborted drive task ends — the
+    /// CLOSE would never reach any live transport and the peer's
+    /// slot would hang open until the session ends. The duplicate
+    /// here is the proof: the first transport got its copy, and the
+    /// replay still delivers one to the second.
+    #[tokio::test]
+    async fn close_sent_on_a_live_transport_is_replayed_on_the_next_attach() {
+        let inner = make_inner_v(Role::Broker, WIRE_VERSION_V2);
+        let (inbound_tx, _inbound_rx) = mpsc::channel(STREAM_QUEUE);
+        inner
+            .streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                7,
+                Slot {
+                    inbound: inbound_tx,
+                    ack: None,
+                    state: StreamState::default(),
+                },
+            );
+        inner.send_data(7, b"tail".to_vec()).await.unwrap();
+
+        // First attach: the data goes out, then the stream ends.
+        let (old_transport, mut old_peer) = tokio::io::duplex(64 * 1024);
+        inner.attach_transport(old_transport).unwrap();
+        inner.replay_on_attach().await;
+        assert_eq!(
+            read_frame_v2(&mut old_peer).await.unwrap(),
+            Frame::Data2 {
+                id: 7,
+                offset: 0,
+                payload: b"tail".to_vec(),
+            }
+        );
+        inner.end_stream(7, CLOSE_NORMAL).await;
+        assert_eq!(
+            read_frame_v2(&mut old_peer).await.unwrap(),
+            Frame::Close {
+                id: 7,
+                reason: CLOSE_NORMAL,
+            },
+            "the CLOSE went out on the live transport"
+        );
+
+        // The transport drops and a new one attaches: the replay
+        // re-sends the CLOSE even though it was already delivered
+        // once — the case where the first send went to a stale
+        // channel instead is indistinguishable from here, and a
+        // duplicate CLOSE for an unknown or already-closed id is
+        // ignored by the peer.
+        inner.detach_transport();
+        let (new_transport, mut new_peer) = tokio::io::duplex(64 * 1024);
+        inner.attach_transport(new_transport).unwrap();
+        inner.replay_on_attach().await;
+        // The retained data replays first (it was never ACKed), and
+        // the CLOSE lands behind it — never ahead of the tail it
+        // closes.
+        assert_eq!(
+            read_frame_v2(&mut new_peer).await.unwrap(),
+            Frame::Data2 {
+                id: 7,
+                offset: 0,
+                payload: b"tail".to_vec(),
+            }
+        );
+        assert_eq!(
+            read_frame_v2(&mut new_peer).await.unwrap(),
+            Frame::Close {
+                id: 7,
+                reason: CLOSE_NORMAL,
+            },
+            "the replay re-sent the CLOSE on the new transport"
         );
         inner.fail_all();
     }

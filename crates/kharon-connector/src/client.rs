@@ -310,8 +310,10 @@ pub async fn run_agent_v2(
         // answers `resumed=true` — this side would build a fresh core
         // under the broker's resumed one, and the two cores' stream
         // ids would collide. The window is already enforced at dial
-        // time by the lazy check above; if this dial fails, the next
-        // one re-checks it (and discards) before presenting anything.
+        // time by the lazy check above; if this dial fails, the error
+        // path below restarts the timer for the remainder of the
+        // window (and the next dial re-checks it before presenting
+        // anything).
         state.cancel_park_timer();
     }
     let session = match dial(params, &mut Vec::new(), &AuthMode::V2 { resume }).await {
@@ -328,7 +330,29 @@ pub async fn run_agent_v2(
             on_auth();
             return session.serve().await;
         }
-        Err(FinishError::Client(e)) => return Err(e),
+        Err(FinishError::Client(e)) => {
+            // The dial failed (an outage redial, a refused leg, …):
+            // the grace timer cancelled above must not stay off, or
+            // the parked core and its Chromium connections would live
+            // until the next dial's lazy check — one backoff interval
+            // past the window, and forever if the caller's loop stops
+            // (e.g. on `Unauthorized`). Restart it for what is left
+            // of the window from the original park; if nothing is
+            // left, the core is shut down now (REQ-ARCH-006, Duet
+            // review on PR #432).
+            if state.has_parked_core() {
+                let remaining = state
+                    .parked_since
+                    .map(|since| GRACE_WINDOW.saturating_sub(since.elapsed()))
+                    .unwrap_or_default();
+                if remaining.is_zero() {
+                    state.discard_core();
+                } else {
+                    state.start_park_timer(remaining);
+                }
+            }
+            return Err(e);
+        }
     };
     on_auth();
     let AuthedSession {
@@ -1022,6 +1046,63 @@ mod tests {
         assert!(
             core.is_dead(),
             "the timer shut the parked core down at the window"
+        );
+    }
+
+    /// REQ-ARCH-006 (Duet review, PR #432): a failed resume dial must
+    /// restart the grace timer for the remainder of the window. The
+    /// timer is cancelled before the token is presented (it must not
+    /// fire mid-dial); if the dial then fails and nothing restarts
+    /// it, the parked core outlives its window until some later
+    /// dial's lazy check — forever if the caller's loop stops.
+    #[tokio::test]
+    async fn failed_resume_dial_restarts_the_grace_timer() {
+        // A broker address nothing listens on: every dial is refused.
+        let dead_broker = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            addr
+        };
+        let params = AgentParams {
+            transport: Transport::Tls {
+                broker: dead_broker,
+                host: None,
+            },
+            server_name: "127.0.0.1".into(),
+            pin: [0; 32],
+            agent_id: "assistant".into(),
+            token: Zeroizing::new("test-token".to_owned()),
+            cdp: "127.0.0.1:9222".parse().unwrap(),
+            devtools: None,
+            proxy: None,
+            proxy_creds: None,
+            outer_roots: None,
+        };
+        let core = agent_core(params.cdp).unwrap();
+        // Parked 800 ms short of the window expiring: the lazy check
+        // at dial time still passes, so the dial is attempted — and
+        // fails. The restarted timer then has ~800 ms to run.
+        let mut state = AgentV2State {
+            core: Some(core.clone()),
+            token: Some(Zeroizing::new(vec![7u8; 32])),
+            parked_since: Some(
+                std::time::Instant::now() - (GRACE_WINDOW - Duration::from_millis(800)),
+            ),
+            ..AgentV2State::default()
+        };
+        let r = run_agent_v2(&params, &mut state, &mut || {}).await;
+        assert!(r.is_err(), "the dial to a dead broker fails");
+        assert!(
+            !core.is_dead(),
+            "the failed dial did not itself kill the core: the window has not run out"
+        );
+        // No further dial happens. The restarted timer must still
+        // shut the core down at the window.
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        assert!(
+            core.is_dead(),
+            "the restarted grace timer shut the parked core down at the window"
         );
     }
 

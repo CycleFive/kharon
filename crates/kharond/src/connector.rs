@@ -652,7 +652,9 @@ impl Hub {
     /// takeover, still-attached) v2 session, in order: it is a v2
     /// session, the presenting attach authenticated with the *same*
     /// credential binding (same Connect record / expiry; tunnel
-    /// credentials bind by agent id alone), the session is still live
+    /// credentials bind by agent id alone), the session core is not
+    /// dead (a claim must never promise a core whose serve task is
+    /// already on its way out), the session is still live
     /// under the [`Hub::live_now`] rule, its grace window has not run
     /// out, and the presented token's hash is the current one.
     fn resume_ok(
@@ -665,6 +667,7 @@ impl Hub {
         now: Instant,
     ) -> bool {
         live.wire_version == WIRE_VERSION_V2
+            && !live.session.is_dead()
             && live.expires_at == expires_at
             && live.token_hash.as_deref() == cred_token_hash
             && self.live_now(live, now_unix)

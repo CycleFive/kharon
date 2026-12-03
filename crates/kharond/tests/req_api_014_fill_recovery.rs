@@ -12,6 +12,9 @@
 //! - A fill whose values were sent and whose answer was lost (the
 //!   connection dropped, or the handler was dropped) is `unknown`, not
 //!   `error`: the page may have filled.
+//! - A fill refused by the rate limits (REQ-RL-001) sent nothing: its
+//!   id reads back `rate_limited`, its reply echoes the id, and the id
+//!   may run again once the bucket refills.
 //! - No reply or lookup carries a value; the outcome audit entry
 //!   carries `fill_request_id`.
 
@@ -237,6 +240,74 @@ async fn req_api_014_unsent_fill_may_run_again_under_its_id() {
     assert_eq!(second["status"], "filled", "{second}");
     assert!(second.get("replayed").is_none(), "{second}");
     assert_eq!(r.fake.seen().len(), 1);
+    r.assert_no_value_leaked();
+}
+
+#[tokio::test]
+async fn req_api_014_rate_limited_fill_reads_back_and_may_run_again() {
+    use kharond::api::grant::{Channel, GrantAction, GrantScope, GrantTerms};
+    use kharond::api::rate::RatePolicy;
+    use kharond::config::GrantKind;
+    use kharond::lock::{Clock, ManualClock};
+    use std::sync::Arc;
+
+    // A manual grant clock, so the per-agent bucket refills on demand.
+    let clock = Arc::new(ManualClock::new());
+    let fake = FakeFill::new(FakeAnswer::Filled).with_live_url(LIVE);
+    let (f, c) = (fake.clone(), clock.clone());
+    let h = Harness::with(false, move |b| {
+        let grant_clock: Arc<dyn Clock> = c;
+        b.with_fill_backend(Box::new(f))
+            .with_grant_clock(grant_clock)
+            .with_rate_policy(RatePolicy {
+                fills_per_minute: 1,
+                item_fills_per_window: 100, // isolate the per-agent bucket
+                ..RatePolicy::default()
+            })
+    });
+    // A per-origin grant (not `once`), so REQ-RL-004 does not let a
+    // fill past a full bucket.
+    h.broker
+        .grant_store()
+        .lock()
+        .unwrap()
+        .issue(
+            "alpha",
+            ITEM_A,
+            GrantAction::Fill,
+            "example.com",
+            &GrantTerms {
+                scope: GrantScope::Collection(fixture_collection_id()),
+                kind: GrantKind::PerOrigin,
+                ttl: Some(Duration::from_secs(24 * 60 * 60)),
+                max_uses: None,
+            },
+            Channel::Cli,
+            None,
+            clock.now(),
+        )
+        .unwrap();
+    let mut r = Run {
+        h,
+        fake,
+        replies: Vec::new(),
+    };
+
+    // The first fill spends the bucket.
+    assert_eq!(r.fill(None).await["status"], "filled");
+    let limited = r.fill(Some("rl-1")).await;
+    assert_eq!(limited["status"], "rate_limited", "{limited}");
+    assert_eq!(limited["request_id"], "rl-1", "{limited}");
+    assert_eq!(r.lookup("rl-1")["status"], "rate_limited");
+    assert_eq!(r.fake.seen().len(), 1);
+
+    // Nothing was sent, so the same id fills once the bucket refills.
+    clock.advance(Duration::from_secs(61));
+    let again = r.fill(Some("rl-1")).await;
+    assert_eq!(again["status"], "filled", "{again}");
+    assert!(again.get("replayed").is_none(), "{again}");
+    assert_eq!(r.fake.seen().len(), 2);
+    assert_eq!(r.lookup("rl-1")["status"], "filled");
     r.assert_no_value_leaked();
 }
 

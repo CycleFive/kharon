@@ -109,7 +109,7 @@ pub async fn cdp_stub_stalling(stalls: usize) -> (SocketAddr, Arc<Mutex<Vec<Valu
                     let method = msg["method"].as_str().unwrap_or("");
                     if method == "Runtime.callFunctionOn"
                         && stalls
-                            .fetch_update(
+                            .try_update(
                                 std::sync::atomic::Ordering::SeqCst,
                                 std::sync::atomic::Ordering::SeqCst,
                                 |n| n.checked_sub(1),

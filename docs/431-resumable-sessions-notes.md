@@ -74,9 +74,8 @@ behaviour in REQ-ARCH-006 as written.
 
 ## Stall bound wording
 
-The crate doc states the real stall bound as detection + grace
-(~90 s + 30 s today). #430 (Duet) had not landed when this was
-written, so the doc does not claim the ~20 s detection figure as
-current; it will become true when #430's `IDLE_TIMEOUT` change lands,
-with no v2 change needed — `GRACE_WINDOW` is the only constant this
-work adds to that sum.
+The crate doc states the real stall bound as detection + grace.
+When this was written #430 (Duet) had not landed and detection was
+~90 s; #430's `IDLE_TIMEOUT` change makes it ~20 s, so the bound is
+now about 20 s + 30 s, with no v2 change needed. `GRACE_WINDOW` is the
+only constant this work adds to that sum.

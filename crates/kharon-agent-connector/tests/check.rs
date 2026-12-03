@@ -396,13 +396,17 @@ async fn tls_check_names_an_unresolvable_broker_host() {
     assert!(!stdout.contains(TOKEN));
 }
 
-/// The reconnect loop says how long the session lasted.
+/// The reconnect loop says how long the session lasted, and why it
+/// ended (#430): here the broker closed it.
 #[tokio::test(flavor = "multi_thread")]
 async fn session_end_line_carries_the_duration() {
     let out = run_check_with(None, None, false, true).await;
     assert!(
-        out.stderr
-            .contains("kharon-agent-connector: session ended after 0s; reconnecting\n"),
+        out.stderr.contains(
+            "kharon-agent-connector: session ended after 0s (closed by peer); reconnecting\n"
+        ) || out.stderr.contains(
+            "kharon-agent-connector: session ended after 0s (write error); reconnecting\n"
+        ),
         "{}",
         out.stderr
     );

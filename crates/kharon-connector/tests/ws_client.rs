@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kharon_connector::{
-    AUTH_OK, AgentParams, ClientError, Leg, OuterTlsClass, TlsVersions, Transport, WS_SUBPROTOCOL,
-    WsByteStream, check_once, pin_of_der, read_client_hello, run_agent_once,
+    AUTH_OK, AgentParams, ClientError, Leg, OuterTlsClass, SessionEnd, TlsVersions, Transport,
+    WS_SUBPROTOCOL, WsByteStream, check_once, pin_of_der, read_client_hello, run_agent_once,
     server_config_from_pem, server_config_from_pem_with, spawn_broker, write_server_hello,
     ws_config,
 };
@@ -244,6 +244,7 @@ async fn run(p: &AgentParams) -> Result<(), ClientError> {
     tokio::time::timeout(Duration::from_secs(15), run_agent_once(p))
         .await
         .expect("dial timed out")
+        .map(|_| ())
 }
 
 async fn wait_session(srv: &Server) -> kharon_connector::BrokerSession {
@@ -282,7 +283,15 @@ async fn ws_dial_authenticates_and_relays() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(r, Ok(()));
+    // The broker ended it: the agent sees its peer go, never an idle
+    // timeout (#430).
+    assert!(
+        matches!(
+            r,
+            Ok(SessionEnd::Closed | SessionEnd::ReadError | SessionEnd::WriteError)
+        ),
+        "{r:?}"
+    );
 }
 
 #[tokio::test]

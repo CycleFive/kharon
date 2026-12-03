@@ -180,6 +180,9 @@ pub enum Detail {
     BrowserFailed,
     /// `kharon_open` arguments do not match the schema.
     InvalidOpenRequest,
+    /// A fill's `request_id` (or status's `fill_request_id`) is not
+    /// 1-64 of `[A-Za-z0-9_-]` (#430, REQ-API-014).
+    InvalidRequestId,
 }
 
 impl Detail {
@@ -223,11 +226,12 @@ impl Detail {
             Self::Deadline => "the deadline expired",
             Self::BrowserFailed => "the browser command failed",
             Self::InvalidOpenRequest => "open request does not match the schema",
+            Self::InvalidRequestId => "request_id must be 1-64 of A-Z a-z 0-9 _ -",
         }
     }
 
     /// Every detail (for the REQ-API-006 tests).
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::MissingToken,
         Self::InvalidToken,
         Self::ToolNotAllowed,
@@ -265,6 +269,7 @@ impl Detail {
         Self::Deadline,
         Self::BrowserFailed,
         Self::InvalidOpenRequest,
+        Self::InvalidRequestId,
     ];
 }
 

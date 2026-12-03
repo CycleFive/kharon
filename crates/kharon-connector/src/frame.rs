@@ -182,8 +182,16 @@ pub(crate) fn parse_frame_v2(
 pub(crate) enum FrameError {
     #[error("connector protocol error")]
     Protocol,
+    /// The peer (or the edge in front of it) closed the connection: an
+    /// end of stream, no error.
     #[error("connector connection ended")]
     Eof,
+    /// Reading the connection failed (reset, TLS or WebSocket error).
+    #[error("connector read failed")]
+    Io,
+    /// Writing the connection failed.
+    #[error("connector write failed")]
+    Write,
     #[error("connector idle timeout")]
     Idle,
 }
@@ -241,8 +249,8 @@ where
     writer
         .write_all(&bytes)
         .await
-        .map_err(|_| FrameError::Eof)?;
-    writer.flush().await.map_err(|_| FrameError::Eof)?;
+        .map_err(|_| FrameError::Write)?;
+    writer.flush().await.map_err(|_| FrameError::Write)?;
     Ok(())
 }
 
@@ -253,7 +261,7 @@ where
     match tokio::time::timeout(IDLE_TIMEOUT, reader.read_exact(buf)).await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(FrameError::Eof),
-        Ok(Err(_)) => Err(FrameError::Eof),
+        Ok(Err(_)) => Err(FrameError::Io),
         Err(_) => Err(FrameError::Idle),
     }
 }
@@ -266,8 +274,8 @@ where
     writer
         .write_all(&bytes)
         .await
-        .map_err(|_| FrameError::Eof)?;
-    writer.flush().await.map_err(|_| FrameError::Eof)?;
+        .map_err(|_| FrameError::Write)?;
+    writer.flush().await.map_err(|_| FrameError::Write)?;
     Ok(())
 }
 

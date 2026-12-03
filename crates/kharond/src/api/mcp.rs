@@ -159,10 +159,17 @@ decides, never your claim. Every call is audited.";
 
 // ---------------------------------------------------------------- tools
 
-/// `kharon_status` arguments: none.
+/// `kharon_status` arguments.
 #[derive(Debug, Clone, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct StatusArgs {}
+pub struct StatusArgs {
+    /// The `request_id` you gave a fill (#430, REQ-API-014). The reply
+    /// then carries `fill`: what that fill came to (`in_progress`,
+    /// `unknown`, `not_found`, or its result status). Your own fills
+    /// only, kept for an hour.
+    #[schemars(length(min = 1, max = 64), regex(pattern = r"^[A-Za-z0-9_-]+$"))]
+    pub fill_request_id: Option<String>,
+}
 
 /// `kharon_context` arguments: none (#65).
 #[derive(Debug, Clone, Default, JsonSchema)]
@@ -276,7 +283,8 @@ impl Tool {
     /// Argument names the tool takes (its schema's `properties`).
     pub const fn parameters(self) -> &'static [&'static str] {
         match self {
-            Self::Status | Self::Context => &[],
+            Self::Status => &["fill_request_id"],
+            Self::Context => &[],
             Self::List => &["origin"],
             Self::Search => &["q", "origin"],
             Self::Open => &["item_id"],
@@ -287,6 +295,7 @@ impl Tool {
                 "submit",
                 "post_submit_scrub",
                 "grant_id",
+                "request_id",
             ],
             Self::RequestGrant => &["item_id", "target", "action"],
         }
@@ -311,6 +320,8 @@ impl Tool {
                 "Whether the broker is locked, the calling agent's id, its active grants, and \
                  its cached browser_context_id (null until kharon_context or a fill opened one, \
                  and after a lock or browser restart; reading status never connects). \
+                 With fill_request_id, also what the fill you gave that request_id came to: \
+                 ask this before retrying a fill whose reply you lost. \
                  Same body as GET /v1/status."
             }
             Self::List => {
@@ -335,12 +346,17 @@ impl Tool {
                  own browser context; with submit: true, submit the form once every field \
                  filled. The secret never leaves the broker: the result is a status and the \
                  kinds filled. The live origin must match the item and expected_origin. \
-                 Bounded by the fill deadline (10 s). Audited. Same body as POST /v1/fill."
+                 Bounded by the fill deadline (10 s). Give a request_id to make it \
+                 recoverable: if the reply is lost, kharon_status with fill_request_id says what \
+                 it came to, and the same request_id never fills twice. A status of unknown \
+                 means the values were sent and the answer was lost: check the page before \
+                 retrying. Audited. Same body as POST /v1/fill."
             }
             Self::FillTotp => {
                 "Type the item's current TOTP code into the tab cdp_target_id in your own \
                  browser context; the code is never returned. Refused while the broker clock \
-                 is skewed. Audited. Same body as POST /v1/fill_totp."
+                 is skewed. Takes a request_id as kharon_fill does. Audited. Same body as \
+                 POST /v1/fill_totp."
             }
             Self::Context => {
                 "Your own browser context id (browser_context_id, the CDP browserContextId): \

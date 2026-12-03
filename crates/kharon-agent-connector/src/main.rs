@@ -39,7 +39,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use backoff::{At, Backoff, Outage, err_text, fmt_dur, is_fixed_wait, leg_line_at};
+use backoff::{
+    At, Backoff, HEALTHY_SESSION, Outage, err_text, fmt_dur, is_fixed_wait, leg_line_at,
+    quick_rejoin,
+};
 use kharon_agent_connector::{Config, Dest, cdp_startup_line, load};
 use kharon_connector::{
     AgentParams, AgentV2State, ClientError, Leg, Transport, check_once, run_agent_v2,
@@ -258,6 +261,9 @@ async fn run_until_signal(params: AgentParams, at: At) {
             r = session(&params, &mut state, &mut outage, &mut authed_at) => r,
         };
         let lived = authed_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(10));
+        // #430: a drop after a long healthy session is the path, not the
+        // broker; come back almost at once.
+        let healthy = authed_at.is_some_and(|t| t.elapsed() >= HEALTHY_SESSION);
         // Anything that ends without an authenticated session counts toward
         // the outage summary, whatever the variant.
         if authed_at.is_none()
@@ -275,18 +281,25 @@ async fn run_until_signal(params: AgentParams, at: At) {
                 eprintln!("kharon-agent-connector: cdp is not a loopback socket");
                 return;
             }
-            Ok(()) | Err(ClientError::Disconnected) => {
+            Ok(_) | Err(ClientError::Disconnected) => {
+                // #430: why the transport ended, when it got as far as
+                // serving. A v2 drop parks the core; the redial resumes it.
+                let why = state.last_end().map(|end| end.as_str());
                 match authed_at {
-                    Some(t) => eprintln!(
-                        "kharon-agent-connector: session ended after {}; reconnecting",
-                        fmt_dur(t.elapsed())
+                    Some(t) => eprintln!("{}", ended_line(t.elapsed(), why)),
+                    None => eprintln!(
+                        "kharon-agent-connector: connection ended{}; reconnecting",
+                        why_suffix(why)
                     ),
-                    None => eprintln!("kharon-agent-connector: connection ended; reconnecting"),
                 }
                 if lived {
                     backoff.reset();
                 }
-                backoff.next(&mut rng)
+                if healthy {
+                    quick_rejoin(&mut rng)
+                } else {
+                    backoff.next(&mut rng)
+                }
             }
             Err(e) => {
                 eprintln!("kharon-agent-connector: {}", leg_line_at(&e, &at));
@@ -309,6 +322,21 @@ async fn run_until_signal(params: AgentParams, at: At) {
             return;
         }
     }
+}
+
+/// The line for an authenticated session that ended (#430): its length
+/// and the reason when one is known, never anything the peer sent.
+fn ended_line(lived: Duration, why: Option<&str>) -> String {
+    format!(
+        "kharon-agent-connector: session ended after {}{}; reconnecting",
+        fmt_dur(lived),
+        why_suffix(why)
+    )
+}
+
+/// ` (<why>)`, or nothing when the reason is unknown.
+fn why_suffix(why: Option<&str>) -> String {
+    why.map(|w| format!(" ({w})")).unwrap_or_default()
 }
 
 async fn shutdown() {
@@ -420,6 +448,25 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn session_ended_line_names_the_reason() {
+        assert_eq!(
+            super::ended_line(
+                std::time::Duration::from_secs(570),
+                Some(kharon_connector::SessionEnd::IdleTimeout.as_str())
+            ),
+            "kharon-agent-connector: session ended after 9m30s (idle timeout); reconnecting"
+        );
+    }
+
+    #[test]
+    fn session_ended_line_without_a_known_reason_has_none() {
+        assert_eq!(
+            super::ended_line(std::time::Duration::from_secs(5), None),
+            "kharon-agent-connector: session ended after 5s; reconnecting"
+        );
     }
 
     fn assert_secret_absent(err: &str) {

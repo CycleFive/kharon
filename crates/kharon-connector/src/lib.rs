@@ -98,8 +98,7 @@
 //! - **Parking and grace.** A drop parks the core for
 //!   [`GRACE_WINDOW`] (30 s) from the broker's detection of the drop.
 //!   Detection is bounded by [`IDLE_TIMEOUT`], so the real stall bound
-//!   is detection + grace — about 90 s + 30 s today (~20 s + 30 s once
-//!   #430 lands). Request and fill
+//!   is detection + grace — about 20 s + 30 s (#430). Request and fill
 //!   deadlines are **not** paused by parking. On expiry the parked
 //!   session is torn down exactly as a v1 session is on transport
 //!   death, and its unacknowledged bytes are discarded, never
@@ -167,8 +166,8 @@ pub use devtools::{
 };
 pub use frame::{Frame, encode_frame, encode_frame_v2};
 pub use mux::{
-    AgentCore, BrokerSession, MuxIo, OpenError, StateChange, agent_core, agent_core_discovering,
-    serve_agent, spawn_broker, spawn_broker_v2,
+    AgentCore, BrokerSession, MuxIo, OpenError, SessionEnd, StateChange, agent_core,
+    agent_core_discovering, serve_agent, spawn_broker, spawn_broker_v2,
 };
 pub use proxy::{connect_http_proxy, proxy_creds_line};
 pub use tls::{
@@ -306,10 +305,18 @@ pub const STREAM_QUEUE: usize = 8;
 /// Outbound frames buffered per connection before a writer waits.
 pub const OUTBOX_QUEUE: usize = 32;
 
-/// How often each side sends [`FRAME_PING`] when the connection is idle.
-pub const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
-/// Drop the connection if no frame arrives for this long.
-pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+/// How often each side sends [`FRAME_PING`] (#430: 5 s, was 20 s). Each
+/// side also answers every PING with a PONG, so a side's idle timer is
+/// fed by the replies to its own pings even when the peer pings less
+/// often (a peer built before #430 pings every 20 s).
+pub const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// Drop the connection if no frame arrives for this long (#430: 20 s,
+/// was 90 s). Bounds how long a drop the edge does not report (no close,
+/// no reset) goes unnoticed.
+pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+// The idle timeout covers at least four ping round trips, so one or two
+// lost or late PONGs never end a healthy session.
+const _: () = assert!(IDLE_TIMEOUT.as_secs() >= 4 * PING_INTERVAL.as_secs());
 /// How long the agent waits for its loopback CDP dial.
 pub const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -343,7 +350,7 @@ pub const CLOSE_GONE: u8 = 4;
 /// How long a dropped v2 session core is parked for a resume, from the
 /// broker's detection of the drop (REQ-ARCH-006). The real stall bound
 /// is detection + grace: detection is bounded by [`IDLE_TIMEOUT`], so
-/// today it is ~90 s + 30 s (~20 s + 30 s once #430 lands). Request
+/// it is ~20 s + 30 s (#430). Request
 /// and fill deadlines are *not* paused by parking.
 pub const GRACE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 /// Per-stream cap on retained, unacknowledged bytes in a v2 replay

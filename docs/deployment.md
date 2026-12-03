@@ -705,9 +705,18 @@ kharond writes log lines, not one per stranger:
 
 ```text
 agent connector attached: agent=assistant transport=ws peer=127.0.0.1:41822
-agent connector detached: agent=assistant transport=ws peer=127.0.0.1:41822 after=3600s
+agent connector detached: agent=assistant transport=ws peer=127.0.0.1:41822 after=3600s end=idle timeout
 connector: refused 37 websocket connections in the last 60s (budget 12, protocol 10, hello 5, tls 4, auth 6)
 ```
+
+`end=` on the detached line says why the session ended: `idle timeout`
+(nothing read for 20 seconds), `read error`, `write error`, `closed by
+peer`, `protocol error`, `stream error`, `replaced` (a new session for
+the same agent took over), `broker_stopping` or `credential_expired`.
+On wire v2 a drop parks the session for 30 seconds so it can resume,
+and nothing is logged unless it does not come back: then the line says
+`end=grace_expired after idle timeout` (or whichever reason ended the
+last transport).
 
 The last line appears at most once a minute, plus once at shutdown for
 the last partial minute, and only when something was refused. A refusal on the WebSocket path is counted, never logged
@@ -1321,8 +1330,10 @@ Don't set *HTTP Host Header* on a route.
 setting must be on (it is by default: Cloudflare supports proxied
 WebSocket connections without additional configuration). Cloudflare
 closes idle WebSockets after a period it does not publish; the
-connector's mux pings every 20 seconds, which keeps the connection
-busy. Cloudflare also drops long-lived
+connector's mux pings every 5 seconds, which keeps the connection
+busy. Either end of the mux ends a session that has read nothing for
+20 seconds, so a dead path is noticed within 20 seconds rather than
+after a TCP timeout (#430). Cloudflare also drops long-lived
 WebSockets during edge restarts, and the connector reconnects.
 
 **Cloudflare-side changes (the tunnel, its DNS record, WAF and rate
@@ -2088,10 +2099,15 @@ is configured), and the `outer-tls` line names a certificate class:
 `untrusted issuer`, `name mismatch`, `expired or not yet valid`,
 `other certificate error` or `handshake failed`. A name lookup that
 takes longer than 10 seconds is reported as the `dns` leg. When the
-service ends a session it logs `session ended after <duration>;
-reconnecting`.
+service ends a session it logs `session ended after <duration>
+(<why>); reconnecting`, where `<why>` is `idle timeout`, `read
+error`, `write error`, `closed by peer`, `protocol error`, `stream
+error` or `shutdown`. A session the broker replaced reads `closed by
+peer` here; the broker's own line says `end=replaced`.
 
-The service retries with exponential backoff and full jitter, from 1
+After a session that lived at least 60 seconds, the service rejoins
+within 0 to 250 ms, so a single drop costs well under a second.
+Otherwise it retries with exponential backoff and full jitter, from 1
 second to a 30-second cap. A rejected tunnel credential and a proxy
 authentication failure wait a fixed 60 seconds. With no authenticated
 session for 2 minutes the connector logs one summary line, and repeats it

@@ -116,9 +116,9 @@ impl AuthedSession {
         self.wire_version
     }
 
-    /// Relay until the session ends. A discovery source is read again
-    /// on every CDP dial.
-    pub async fn serve(self) -> Result<(), ClientError> {
+    /// Relay until the session ends, and say why it ended (#430). A
+    /// discovery source is read again on every CDP dial.
+    pub async fn serve(self) -> Result<crate::SessionEnd, ClientError> {
         match self.devtools {
             Some(source) => serve_agent_discovering(self.stream, source).await,
             None => serve_agent(self.stream, self.cdp).await,
@@ -133,10 +133,10 @@ const LEG_TIMEOUT: Duration = Duration::from_secs(10);
 /// Dial the broker once and relay until the session ends.
 ///
 /// [`Ok`] means the session was authenticated and then ended (the caller
-/// reconnects). [`ClientError::Unauthorized`] and [`ClientError::BadCert`]
+/// reconnects); it carries why (#430). [`ClientError::Unauthorized`] and [`ClientError::BadCert`]
 /// mean the broker refused the credential or the pin did not match; no
 /// CDP dial is made in either case.
-pub async fn run_agent_once(params: &AgentParams) -> Result<(), ClientError> {
+pub async fn run_agent_once(params: &AgentParams) -> Result<crate::SessionEnd, ClientError> {
     connect_and_auth(params).await?.serve().await
 }
 
@@ -198,6 +198,8 @@ pub struct AgentV2State {
     /// or is discarded.
     park_timer: Option<tokio::task::JoinHandle<()>>,
     park_timer_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Why the latest transport ended, for the reconnect log (#430).
+    last_end: Option<crate::SessionEnd>,
 }
 
 impl Default for AgentV2State {
@@ -209,6 +211,7 @@ impl Default for AgentV2State {
             parked_since: None,
             park_timer: None,
             park_timer_cancel: None,
+            last_end: None,
         }
     }
 }
@@ -217,6 +220,12 @@ impl AgentV2State {
     /// The wire version the next dial will offer.
     pub fn offered_version(&self) -> u8 {
         self.version
+    }
+
+    /// Why the transport of the latest [`run_agent_v2`] call ended,
+    /// when it got as far as serving (#430).
+    pub fn last_end(&self) -> Option<crate::SessionEnd> {
+        self.last_end
     }
 
     /// Whether a session core is parked, waiting out its grace window.
@@ -285,10 +294,12 @@ pub async fn run_agent_v2(
     state: &mut AgentV2State,
     on_auth: &mut (dyn FnMut() + Send),
 ) -> Result<(), ClientError> {
+    state.last_end = None;
     if state.version == WIRE_VERSION {
         let session = connect_and_auth(params).await?;
         on_auth();
-        return session.serve().await;
+        state.last_end = Some(session.serve().await?);
+        return Ok(());
     }
     // Agent-side grace, lazy half: a core parked longer than the
     // window is dead weight — the broker has torn its side down by
@@ -328,7 +339,8 @@ pub async fn run_agent_v2(
             state.discard_core();
             let session = connect_and_auth(params).await?;
             on_auth();
-            return session.serve().await;
+            state.last_end = Some(session.serve().await?);
+            return Ok(());
         }
         Err(FinishError::Client(e)) => {
             // The dial failed (an outage redial, a refused leg, …):
@@ -398,6 +410,7 @@ pub async fn run_agent_v2(
     state.parked_since = None;
     core.attach(stream).await;
     core.detached_or_dead().await;
+    state.last_end = core.end_reason();
     if core.is_dead() {
         state.discard_core();
     } else {

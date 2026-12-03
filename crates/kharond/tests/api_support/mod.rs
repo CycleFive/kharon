@@ -620,6 +620,9 @@ pub enum FakeAnswer {
     /// (#118): `FillOutcome::Timeout` from a `kharon:deadline`
     /// exception, returned before the broker's own deadline.
     PageDeadline,
+    /// The fill call was sent and the connection dropped before its
+    /// answer (#430): `unknown` / `connection_lost`.
+    ConnectionLost,
 }
 
 /// A [`FillBackend`] without a browser: agents `alpha` and `beta`
@@ -730,6 +733,9 @@ impl FillBackend for FakeFill {
                 FakeAnswer::IframeNotAllowlisted => FillOutcome::IframeNotAllowlisted,
                 FakeAnswer::Stall => std::future::pending().await,
                 FakeAnswer::PageDeadline => FillOutcome::Timeout,
+                FakeAnswer::ConnectionLost => {
+                    FillOutcome::Unknown(kharond::cdp::fill::UNKNOWN_CONNECTION_LOST)
+                }
             }
         })
     }

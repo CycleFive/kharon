@@ -264,6 +264,13 @@ impl ScrubNote {
     }
 }
 
+/// [`FillOutcome::Unknown`] detail: the connection to the browser
+/// ended after the fill call was sent (#430).
+pub const UNKNOWN_CONNECTION_LOST: &str = "connection_lost";
+/// [`FillOutcome::Unknown`] detail: the fill call's reply did not come
+/// back in time (#430).
+pub const UNKNOWN_REPLY_TIMEOUT: &str = "reply_timeout";
+
 /// The outcome of one fill attempt, one-to-one with `FillResult.status`
 /// in SPEC §6.
 #[derive(Debug, PartialEq, Eq)]
@@ -321,6 +328,11 @@ pub enum FillOutcome {
         step: u32,
     },
     Error(String),
+    /// #430: the fill call was sent to the page and its answer never
+    /// came back (the connection dropped, or the reply timed out). The
+    /// values may or may not be in the page. Status `unknown`, detail
+    /// `connection_lost` or `reply_timeout`.
+    Unknown(&'static str),
 }
 
 impl FillOutcome {
@@ -342,6 +354,7 @@ impl FillOutcome {
             Self::UnknownTarget => "not_found",
             Self::Timeout => "timeout",
             Self::ClockSkew | Self::TotpUnsupported | Self::Error(_) => "error",
+            Self::Unknown(_) => "unknown",
         }
     }
 
@@ -361,6 +374,7 @@ impl FillOutcome {
             Self::MethodDrift { .. } => Some("method_drift"),
             Self::MethodNotReady { .. } => Some("method_not_ready"),
             Self::Error(_) => Some("cdp_error"),
+            Self::Unknown(detail) => Some(detail),
             _ => None,
         }
     }
@@ -877,8 +891,10 @@ impl FillEngine {
 
         let result = match call {
             Err(CdpError::Protocol { code, message }) => return map_context_error(code, &message),
-            Err(CdpError::Timeout) => return FillOutcome::Error("fill call timed out".into()),
-            Err(e) => return FillOutcome::Error(e.to_string()),
+            // #430: the call left with the values, so a lost answer is
+            // not a failure: the page may have filled (and submitted).
+            Err(CdpError::Timeout) => return FillOutcome::Unknown(UNKNOWN_REPLY_TIMEOUT),
+            Err(_) => return FillOutcome::Unknown(UNKNOWN_CONNECTION_LOST),
             Ok(r) => r,
         };
 

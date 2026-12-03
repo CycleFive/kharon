@@ -358,6 +358,12 @@ pub struct Entry {
     /// outcome entry (REQ-AUD-003†). Not a secret and not agent-supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// The agent's own id for a fill (`request_id` in its arguments;
+    /// #430, REQ-API-014), on that fill's outcome entry, so an outcome
+    /// the agent asks about can be found in the log. 1..=64 of
+    /// `[A-Za-z0-9_-]`, validated before it is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_request_id: Option<String>,
     /// Number of fields a `fill_dispatch` is about to fill (1..=3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_count: Option<u64>,
@@ -442,6 +448,7 @@ impl Entry {
             recovered_seq: None,
             file_sha256: None,
             request_id: None,
+            fill_request_id: None,
             field_count: None,
             rung: None,
             step_index: None,
@@ -527,6 +534,11 @@ impl Entry {
     }
 
     /// The method step a drifted fill ended at (#382).
+    pub fn fill_request_id(mut self, v: impl Into<String>) -> Self {
+        self.fill_request_id = Some(v.into());
+        self
+    }
+
     pub fn step_index(mut self, v: u64) -> Self {
         self.step_index = Some(v);
         self

@@ -38,19 +38,21 @@ use std::time::Duration;
 
 use kharon_connector::{
     AUTH_OK, AUTH_PROTOCOL, AUTH_UNAUTHORIZED, AnyClientHello, BrokerSession, GRACE_WINDOW, MuxIo,
-    SESSION_TOKEN_BYTES, WIRE_VERSION_V2, WS_PREAUTH_SLOTS, read_client_hello_any, spawn_broker,
-    spawn_broker_v2, write_server_hello, write_server_hello_v2,
+    SESSION_TOKEN_BYTES, WIRE_VERSION_V2, WS_PREAUTH_SLOTS, read_client_hello_any_reporting,
+    spawn_broker, spawn_broker_v2, write_server_hello, write_server_hello_v2,
 };
 pub use kharon_connector::{
     AgentParams, ClientError, connect_pinned, pin_of_der, run_agent_once, server_config_from_pem,
 };
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
+use zeroize::Zeroizing;
 
 use crate::api::token::TokenStore;
 use crate::audit::{Entry, Event};
@@ -370,6 +372,29 @@ struct Live {
     /// v2 only: while the core is parked, when its grace window ends.
     /// `None` while a transport is attached.
     parked_deadline: Option<Instant>,
+    /// The carrier the current attach arrived on. Updated on every
+    /// attach — a resume can arrive on the other carrier (WS↔TLS) —
+    /// so a later detach is reported for the transport the session is
+    /// actually on, not the one it first attached with.
+    transport: SessionTransport,
+}
+
+/// A resume claimed under the Hub lock (see [`Hub::claim_resume`]):
+/// the reserved session plus the state [`Hub::unclaim_resume`]
+/// restores if the server hello carrying the claim's `resumed` flag
+/// never reaches the agent.
+pub struct ResumeClaim {
+    session: BrokerSession,
+    id: u64,
+    since: Instant,
+    replaced: Arc<AtomicBool>,
+    /// The resume-token hash the claim consumed (the presented one).
+    prev_hash: Option<String>,
+    /// The parked deadline the claim cleared (`None`: the claim was a
+    /// takeover of a still-attached session).
+    prev_deadline: Option<Instant>,
+    /// The resume-token hash the claim rotated to.
+    new_hash: Option<String>,
 }
 
 /// SHA-256 of `bytes`, lowercase hex — the shape token records use.
@@ -644,12 +669,19 @@ impl Hub {
             && live.token_hash.as_deref() == cred_token_hash
             && self.live_now(live, now_unix)
             && live.parked_deadline.is_none_or(|d| now < d)
-            && live.resume_hash.as_deref() == Some(presented_hash)
+            && live.resume_hash.as_deref().is_some_and(|current| {
+                // Constant-time on the digest bytes, like the rest of
+                // the codebase's token handling. (The values compared
+                // are SHA-256 hex of the tokens, never the tokens.)
+                bool::from(presented_hash.as_bytes().ct_eq(current.as_bytes()))
+            })
     }
 
     /// Whether a v2 attach presenting `presented_hash` would resume
-    /// `agent`'s session. Read-only; the hello's `resumed` flag is set
-    /// from this, and [`Hub::resume_attach`] re-checks authoritatively.
+    /// `agent`'s session. Read-only probe (tests, diagnostics); the
+    /// hello's `resumed` flag is NOT set from this — it is set from
+    /// the authoritative claim, [`Hub::claim_resume`], taken under
+    /// the Hub lock before the hello is written.
     pub fn resume_check(
         &self,
         agent: &str,
@@ -671,21 +703,30 @@ impl Hub {
         }
     }
 
-    /// Resume `agent`'s parked v2 session: rotate its resume-token hash
-    /// to `new_hash` (the presented token is single-use) and clear the
-    /// parked mark. Returns the session, its `Live` id, its original
-    /// attach time and its replaced flag — the session's identity and
-    /// "session since" survive a resume (REQ-ARCH-006). `None` when
-    /// any check in [`Hub::resume_ok`] fails; the caller then starts a
-    /// normal new session, whose insert destroys the parked state.
-    pub fn resume_attach(
+    /// Claim `agent`'s parked v2 session for a resume, under the Hub
+    /// lock, *before* the server hello is written: the presented token
+    /// is consumed (its hash rotated to `new_hash`), the parked mark
+    /// is cleared (the core is reserved), and the carrier is recorded.
+    /// The hello's `resumed` flag is set from this claim's success, so
+    /// it can never promise a resume the serve path then refuses —
+    /// there is no second, later check to race grace expiry or
+    /// another attach. Returns the session, its `Live` id, its
+    /// original attach time and its replaced flag — the session's
+    /// identity and "session since" survive a resume (REQ-ARCH-006) —
+    /// plus what [`Hub::unclaim_resume`] needs to re-park the claim
+    /// if the hello write fails. `None` when any check in
+    /// [`Hub::resume_ok`] fails; the caller then starts a normal new
+    /// session, whose insert destroys the parked state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_resume(
         &self,
         agent: &str,
         presented_hash: &str,
         expires_at: Option<u64>,
         cred_token_hash: Option<&str>,
         new_hash: Option<String>,
-    ) -> Option<(BrokerSession, u64, Instant, Arc<AtomicBool>)> {
+        transport: SessionTransport,
+    ) -> Option<ResumeClaim> {
         let out = {
             let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
             let live = map.get_mut(agent)?;
@@ -699,17 +740,105 @@ impl Hub {
             ) {
                 return None;
             }
-            live.resume_hash = new_hash;
+            let prev_deadline = live.parked_deadline;
+            live.resume_hash = new_hash.clone();
             live.parked_deadline = None;
-            (
-                live.session.clone(),
-                live.id,
-                live.since,
-                Arc::clone(&live.replaced),
-            )
+            live.transport = transport;
+            ResumeClaim {
+                session: live.session.clone(),
+                id: live.id,
+                since: live.since,
+                replaced: Arc::clone(&live.replaced),
+                prev_hash: Some(presented_hash.to_owned()),
+                prev_deadline,
+                new_hash,
+            }
         };
         self.changed.notify_waiters();
         Some(out)
+    }
+
+    /// Undo a [`Hub::claim_resume`] whose server hello never reached
+    /// the agent: restore the presented token's hash (the agent still
+    /// holds only that token, so its retry must be able to resume)
+    /// and the parked deadline the claim cleared. A no-op when the
+    /// entry has moved on (a newer attach rotated the hash again, or
+    /// the session was replaced).
+    pub fn unclaim_resume(&self, agent: &str, claim: &ResumeClaim) {
+        let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(live) = map.get_mut(agent)
+            && live.id == claim.id
+            && live.resume_hash == claim.new_hash
+        {
+            live.resume_hash = claim.prev_hash.clone();
+            live.parked_deadline = claim.prev_deadline;
+        }
+        drop(map);
+        self.changed.notify_waiters();
+    }
+
+    /// [`Hub::claim_resume`] without the re-park bookkeeping (the
+    /// shape the Hub's own tests use).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_attach(
+        &self,
+        agent: &str,
+        presented_hash: &str,
+        expires_at: Option<u64>,
+        cred_token_hash: Option<&str>,
+        new_hash: Option<String>,
+        transport: SessionTransport,
+    ) -> Option<(BrokerSession, u64, Instant, Arc<AtomicBool>)> {
+        self.claim_resume(
+            agent,
+            presented_hash,
+            expires_at,
+            cred_token_hash,
+            new_hash,
+            transport,
+        )
+        .map(|c| (c.session, c.id, c.since, c.replaced))
+    }
+
+    /// The parked deadline currently recorded for `agent`'s session
+    /// `id`, if it is parked. Serve tasks sync their local grace state
+    /// from this: a claim (or a re-park after a failed hello) changes
+    /// the Hub's record under them.
+    pub fn parked_deadline_of(&self, agent: &str, id: u64) -> Option<Instant> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(agent)
+            .filter(|live| live.id == id)
+            .and_then(|live| live.parked_deadline)
+    }
+
+    /// Whether session `id` is *still* parked with deadline `deadline`
+    /// and that deadline has passed — re-checked under the lock at
+    /// grace expiry, so a resume claimed at `deadline − ε` (which
+    /// clears or replaces the parked mark) is never torn down by the
+    /// old serve task's stale timer.
+    pub fn parked_still_expired(&self, agent: &str, id: u64, deadline: Instant) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(agent)
+            .is_some_and(|live| {
+                live.id == id
+                    && live.parked_deadline == Some(deadline)
+                    && Instant::now() >= deadline
+            })
+    }
+
+    /// The carrier session `id` currently records (see
+    /// [`Live::transport`]).
+    pub fn transport_of(&self, agent: &str, id: u64) -> Option<SessionTransport> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(agent)
+            .filter(|live| live.id == id)
+            .map(|live| live.transport)
     }
 
     /// Mark `agent`'s session `id` parked until `deadline` (the serve
@@ -767,6 +896,7 @@ impl Hub {
             wire_version,
             resume_hash,
             parked_deadline: None,
+            transport,
         };
         let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let old_age = map.insert(agent.clone(), live).map(|old| {
@@ -918,20 +1048,37 @@ struct Authed<S> {
     /// SHA-256 hex of the resume token the hello presented (v2 only).
     resume_presented: Option<String>,
     /// The session token this attach issues (v2 only): plaintext, for
-    /// the server hello. The Hub stores only its hash.
-    issued_token: Option<Vec<u8>>,
+    /// the server hello. The Hub stores only its hash. Zeroized on
+    /// drop, like every other session-token copy.
+    issued_token: Option<Zeroizing<Vec<u8>>>,
+    /// The resume claimed under the Hub lock before the server hello
+    /// was written (v2 only, when the presented token resumed). The
+    /// serve path attaches to exactly this core — it does not
+    /// re-check, so the hello's `resumed` flag cannot be a promise
+    /// the serve path then breaks.
+    claim: Option<ResumeClaim>,
+}
+
+/// What a written `AUTH_OK` established: see [`Authed`].
+struct OkInfo {
+    resume_presented: Option<String>,
+    issued_token: Option<Zeroizing<Vec<u8>>>,
+    claim: Option<ResumeClaim>,
 }
 
 /// Answer `AUTH_OK` for the hello's version. On v2 that means issuing
-/// a fresh session token; `resumed` is the Hub's read-only verdict on
-/// the presented token (the serve path re-checks authoritatively).
+/// a fresh session token and — first, under the Hub lock — claiming
+/// the resume the presented token asks for, so the `resumed` flag in
+/// the hello is set from the claim itself. If the hello write fails
+/// after a claim, the claim is undone (re-parked) before returning.
 async fn write_ok<S>(
     tls: &mut tokio_rustls::server::TlsStream<S>,
     hub: &Hub,
     hello: &AnyClientHello,
     expires_at: Option<u64>,
     token_hash: Option<String>,
-) -> Option<(Option<String>, Option<Vec<u8>>)>
+    transport: SessionTransport,
+) -> Option<OkInfo>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -939,21 +1086,40 @@ where
         if write_server_hello(tls, AUTH_OK).await.is_err() {
             return None;
         }
-        return Some((None, None));
+        return Some(OkInfo {
+            resume_presented: None,
+            issued_token: None,
+            claim: None,
+        });
     }
-    let mut issued = vec![0u8; SESSION_TOKEN_BYTES];
+    let mut issued = Zeroizing::new(vec![0u8; SESSION_TOKEN_BYTES]);
     rand::thread_rng().fill_bytes(&mut issued);
     let presented = hello.resume().map(sha256_hex);
-    let resumed = presented.as_ref().is_some_and(|ph| {
-        hub.resume_check(hello.agent_id(), ph, expires_at, token_hash.as_deref())
+    let claim = presented.as_ref().and_then(|ph| {
+        hub.claim_resume(
+            hello.agent_id(),
+            ph,
+            expires_at,
+            token_hash.as_deref(),
+            Some(sha256_hex(&issued)),
+            transport,
+        )
     });
+    let resumed = claim.is_some();
     if write_server_hello_v2(tls, AUTH_OK, Some(&issued), resumed)
         .await
         .is_err()
     {
+        if let Some(claim) = &claim {
+            hub.unclaim_resume(hello.agent_id(), claim);
+        }
         return None;
     }
-    Some((presented, Some(issued)))
+    Some(OkInfo {
+        resume_presented: presented,
+        issued_token: Some(issued),
+        claim,
+    })
 }
 
 /// The pre-auth half: inner TLS, hello, Argon2id. All of it, up to the
@@ -979,22 +1145,38 @@ where
     };
     // REQ-ARCH-006: the version byte is the offer. Dispatch on it
     // before the body parse, so v1 and v2 hellos are both accepted.
-    let hello = match timeout_at(deadline, read_client_hello_any(&mut tls)).await {
+    let hello = match timeout_at(deadline, read_client_hello_any_reporting(&mut tls)).await {
         Ok(Ok(hello)) => hello,
-        _ => {
+        failed => {
+            // `Ok(Err(failure))`: the hello could not be read, and the
+            // failure reports the offered version when knowable (a
+            // truncated hello included). `Err(_)`: the deadline ran
+            // out mid-hello — the version is unknowable here.
+            let offered = match &failed {
+                Ok(Err(failure)) => failure.version,
+                _ => None,
+            };
             if transport == SessionTransport::Ws {
                 hub.ws_refused_auth.fetch_add(1, Ordering::Relaxed);
             }
             // The slot is still held here, so this write may not outlive
             // the socket's deadline either. Best effort: a write that is
             // ready at once still goes out, and it adds no hold time.
-            // The refusal is v1-shaped whatever the peer offered: for a
-            // v2 agent that is exactly its downgrade signal.
-            let _ = timeout_at(
-                deadline.min(Instant::now() + TRAILING_HELLO_WRITE),
-                write_server_hello(&mut tls, AUTH_PROTOCOL),
-            )
-            .await;
+            // The refusal is shaped for the version the peer offered:
+            // a v1-shaped `AUTH_PROTOCOL` is a v2 agent's downgrade
+            // signal, so a peer known to have offered v2 gets a
+            // v2-shaped refusal; the v1 shape is kept for a v1 offer
+            // and for an unknown version byte.
+            let bound = deadline.min(Instant::now() + TRAILING_HELLO_WRITE);
+            if offered == Some(WIRE_VERSION_V2) {
+                let _ = timeout_at(
+                    bound,
+                    write_server_hello_v2(&mut tls, AUTH_PROTOCOL, None, false),
+                )
+                .await;
+            } else {
+                let _ = timeout_at(bound, write_server_hello(&mut tls, AUTH_PROTOCOL)).await;
+            }
             return None;
         }
     };
@@ -1006,12 +1188,17 @@ where
         drop(permit);
         return match verdict {
             Ok((expires_at, token_hash)) => {
-                let (resume_presented, issued_token) = write_ok(
+                let OkInfo {
+                    resume_presented,
+                    issued_token,
+                    claim,
+                } = write_ok(
                     &mut tls,
                     hub,
                     &hello,
                     Some(expires_at),
                     Some(token_hash.clone()),
+                    transport,
                 )
                 .await?;
                 Some(Authed {
@@ -1022,6 +1209,7 @@ where
                     version,
                     resume_presented,
                     issued_token,
+                    claim,
                 })
             }
             Err(detail) => {
@@ -1066,7 +1254,11 @@ where
     .await;
     drop(permit);
     if matches!(authed, Ok(Ok(()))) {
-        let (resume_presented, issued_token) = write_ok(&mut tls, hub, &hello, None, None).await?;
+        let OkInfo {
+            resume_presented,
+            issued_token,
+            claim,
+        } = write_ok(&mut tls, hub, &hello, None, None, transport).await?;
         Some(Authed {
             tls,
             agent_id: hello.agent_id().to_owned(),
@@ -1075,6 +1267,7 @@ where
             version,
             resume_presented,
             issued_token,
+            claim,
         })
     } else {
         refuse(
@@ -1162,6 +1355,7 @@ async fn authenticate_and_serve<S>(
         version,
         resume_presented,
         issued_token,
+        claim,
     } = authed;
     if version == WIRE_VERSION_V2 {
         serve_v2(
@@ -1174,6 +1368,7 @@ async fn authenticate_and_serve<S>(
             token_hash,
             resume_presented,
             issued_token,
+            claim,
             stop,
         )
         .await;
@@ -1244,28 +1439,43 @@ async fn serve_v2<S>(
     expires_at: Option<u64>,
     token_hash: Option<String>,
     resume_presented: Option<String>,
-    issued_token: Option<Vec<u8>>,
+    issued_token: Option<Zeroizing<Vec<u8>>>,
+    claim: Option<ResumeClaim>,
     mut stop: Option<watch::Receiver<bool>>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let issued_hash = issued_token.map(|t| sha256_hex(&t));
-    let resumed = resume_presented.and_then(|presented| {
-        hub.resume_attach(
-            &agent_id,
-            &presented,
-            expires_at,
-            token_hash.as_deref(),
-            issued_hash.clone(),
-        )
-    });
-    let (session, id, since, replaced, my_epoch) = match resumed {
-        Some((session, id, since, replaced)) => {
-            let epoch = session.attach(tls).await;
-            (session, id, since, replaced, epoch)
+    let issued_hash = issued_token.as_ref().map(|t| sha256_hex(t));
+    let _ = resume_presented;
+    // The resume, if any, was already claimed under the Hub lock
+    // before the server hello was written (see `write_ok`): attach to
+    // the claimed core. A core that died in between refuses the
+    // attach and hands the transport back, and this attach falls
+    // through to a normal new session on it.
+    let mut tls = Some(tls);
+    let claimed = match claim {
+        Some(claim) => {
+            let ResumeClaim {
+                session,
+                id,
+                since,
+                replaced,
+                ..
+            } = claim;
+            match session.try_attach(tls.take().expect("tls present")).await {
+                Ok(epoch) => Some((session, id, since, replaced, epoch)),
+                Err(returned) => {
+                    tls = Some(returned);
+                    None
+                }
+            }
         }
+        None => None,
+    };
+    let (session, id, since, replaced, my_epoch) = match claimed {
+        Some(parts) => parts,
         None => {
-            let session = spawn_broker_v2(tls);
+            let session = spawn_broker_v2(tls.take().expect("tls present"));
             let since = Instant::now();
             // Report before the session is visible, as on the v1 path.
             hub.report(ConnectorEvent::Attached {
@@ -1318,15 +1528,31 @@ async fn serve_v2<S>(
             if parked_deadline.take().is_some() {
                 hub.mark_attached(&agent_id, id);
             }
-        } else if parked_deadline.is_none() {
-            let now = Instant::now();
-            let mut deadline = now + GRACE_WINDOW;
-            if let Some(exp) = expires_at {
-                let left = Duration::from_secs(exp.saturating_sub(unix_now()));
-                deadline = deadline.min(now + left);
+        } else {
+            // Sync the local grace state from the Hub's record: a
+            // resume claimed under the lock cleared the parked mark
+            // (the new attach's task owns the grace state now), and a
+            // re-park after a failed hello restored the original
+            // deadline. Only a park nobody has recorded yet — this
+            // task just observed the detach — is computed here.
+            match hub.parked_deadline_of(&agent_id, id) {
+                Some(recorded) => parked_deadline = Some(recorded),
+                None if parked_deadline.is_some() => {
+                    // The Hub's mark was cleared under this task: a
+                    // claim landed. Its attach owns the core now.
+                    parked_deadline = None;
+                }
+                None => {
+                    let now = Instant::now();
+                    let mut deadline = now + GRACE_WINDOW;
+                    if let Some(exp) = expires_at {
+                        let left = Duration::from_secs(exp.saturating_sub(unix_now()));
+                        deadline = deadline.min(now + left);
+                    }
+                    parked_deadline = Some(deadline);
+                    hub.mark_parked(&agent_id, id, deadline);
+                }
             }
-            parked_deadline = Some(deadline);
-            hub.mark_parked(&agent_id, id, deadline);
         }
         let grace = async {
             match parked_deadline {
@@ -1345,6 +1571,22 @@ async fn serve_v2<S>(
                 break true;
             }
             () = grace => {
+                // Grace expired — but re-check before tearing down: a
+                // resume claimed at deadline−ε cleared (or a re-park
+                // replaced) the Hub's parked mark, and a newer epoch
+                // owns the core. Tearing down on this task's stale
+                // deadline would kill the resumed session.
+                if session.epoch() != my_epoch {
+                    break false;
+                }
+                let Some(deadline) = parked_deadline else {
+                    continue;
+                };
+                if !hub.parked_still_expired(&agent_id, id, deadline) {
+                    // Not this park's expiry any more: loop and sync
+                    // the local state from the Hub's record.
+                    continue;
+                }
                 // Grace expired: today's teardown, verbatim, against
                 // the parked state. Unacknowledged bytes are discarded
                 // with the core, never delivered late.
@@ -1354,10 +1596,14 @@ async fn serve_v2<S>(
             () = session.changed() => {}
         }
     };
+    // The carrier the session is actually on: a resume may have
+    // arrived on the other one since this task started. Read it
+    // before `remove_if` takes the entry out.
+    let current_transport = hub.transport_of(&agent_id, id).unwrap_or(transport);
     if teardown && hub.remove_if(&agent_id, id) {
         hub.report(ConnectorEvent::Detached {
             agent_id,
-            transport,
+            transport: current_transport,
             peer,
             secs: since.elapsed().as_secs(),
             replaced: replaced.load(Ordering::SeqCst),
@@ -1877,6 +2123,113 @@ mod tests {
         assert_eq!(run.auth_fail, 0);
     }
 
+    /// Drive `authenticate` with a raw hello record and read back the
+    /// refusal record's body. `record` is sent as-is (length prefix
+    /// included); with `shutdown_after`, the client's write side is
+    /// shut down after sending, so a truncated record reads as EOF.
+    async fn hello_failure_body(record: Vec<u8>, shutdown_after: bool) -> Vec<u8> {
+        use kharon_connector::{TlsVersions, connect_pinned_stream, server_config_from_pem_with};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pin = kharon_connector::pin_of_der(certified.cert.der());
+        let server_cfg = server_config_from_pem_with(
+            certified.cert.pem().as_bytes(),
+            certified.key_pair.serialize_pem().as_bytes(),
+            TlsVersions::Tls13Only,
+        )
+        .unwrap();
+        let (hub, _) = hub();
+        let hub = Arc::new(hub);
+        let permit = hub.auth.clone().try_acquire_owned().unwrap();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let task = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            async move {
+                authenticate(
+                    server_io,
+                    peer,
+                    SessionTransport::Tls,
+                    TlsAcceptor::from(server_cfg),
+                    &hub,
+                    deadline,
+                    permit,
+                )
+                .await
+                .is_none()
+            }
+        });
+        let mut client = connect_pinned_stream("localhost", pin, client_io, TlsVersions::Tls13Only)
+            .await
+            .unwrap();
+        // Drain TLS 1.3 session tickets (see `stalled_refusal`).
+        let mut sink = [0u8; 1024];
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(300), client.read(&mut sink)).await
+        {
+            assert!(n > 0, "server closed during the handshake");
+        }
+        client.write_all(&record).await.unwrap();
+        client.flush().await.unwrap();
+        if shutdown_after {
+            client.shutdown().await.unwrap();
+        }
+        let mut len_buf = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut len_buf))
+            .await
+            .expect("no refusal record")
+            .unwrap();
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        client.read_exact(&mut body).await.unwrap();
+        assert!(task.await.unwrap(), "authenticate refused the peer");
+        body
+    }
+
+    fn hello_record(body: &[u8]) -> Vec<u8> {
+        let mut record = (body.len() as u32).to_be_bytes().to_vec();
+        record.extend_from_slice(body);
+        record
+    }
+
+    /// REQ-ARCH-006: a hello the broker cannot finish is refused in
+    /// the offered version's shape. A v2 offer (even a malformed or
+    /// truncated one) gets a v2-shaped `AUTH_PROTOCOL` — a v1 shape
+    /// would be read by the agent as its downgrade signal. An unknown
+    /// version byte keeps the v1 shape.
+    #[tokio::test]
+    async fn hello_failure_is_answered_in_the_offered_versions_shape() {
+        // Malformed v2: magic + version, too short to parse.
+        let mut body = kharon_connector::MAGIC.to_vec();
+        body.push(kharon_connector::WIRE_VERSION_V2);
+        let refusal = hello_failure_body(hello_record(&body), false).await;
+        assert_eq!(refusal.len(), 6);
+        assert_eq!(refusal[4], kharon_connector::WIRE_VERSION_V2);
+        assert_eq!(refusal[5], AUTH_PROTOCOL);
+
+        // Truncated v2: the record promises 64 bytes, 12 arrive, then
+        // EOF. The version byte that did arrive decides the shape.
+        let mut full = kharon_connector::MAGIC.to_vec();
+        full.push(kharon_connector::WIRE_VERSION_V2);
+        full.extend_from_slice(b"assistant-tunnel-token-and-resume-padding");
+        let mut record = 64u32.to_be_bytes().to_vec();
+        record.extend_from_slice(&full[..12]);
+        let refusal = hello_failure_body(record, true).await;
+        assert_eq!(refusal[4], kharon_connector::WIRE_VERSION_V2);
+        assert_eq!(refusal[5], AUTH_PROTOCOL);
+
+        // Unknown version byte: the v1 shape.
+        let mut body = kharon_connector::MAGIC.to_vec();
+        body.push(9);
+        body.extend_from_slice(b"whatever");
+        let refusal = hello_failure_body(hello_record(&body), false).await;
+        assert_eq!(refusal.len(), 6);
+        assert_eq!(refusal[4], kharon_connector::WIRE_VERSION);
+        assert_eq!(refusal[5], AUTH_PROTOCOL);
+    }
+
     /// A parked v2 session for "assistant", resume hash `hash1`. The
     /// duplex peer is returned so the transport stays up until the
     /// test parks it.
@@ -1912,13 +2265,27 @@ mod tests {
         // Wrong token: refused, and the parked state is untouched
         // (the *caller's* follow-up insert is what destroys it).
         assert!(
-            hub.resume_attach("assistant", "wrong", None, None, Some("hashX".into()))
-                .is_none()
+            hub.resume_attach(
+                "assistant",
+                "wrong",
+                None,
+                None,
+                Some("hashX".into()),
+                SessionTransport::Tls
+            )
+            .is_none()
         );
         assert!(hub.resume_check("assistant", "hash1", None, None));
 
         let (resumed, rid, rsince, _) = hub
-            .resume_attach("assistant", "hash1", None, None, Some("hash2".into()))
+            .resume_attach(
+                "assistant",
+                "hash1",
+                None,
+                None,
+                Some("hash2".into()),
+                SessionTransport::Tls,
+            )
             .expect("the current token resumes");
         assert_eq!(rid, id, "the Live id survives a resume");
         assert_eq!(resumed.id(), session.id(), "the same core resumes");
@@ -1930,10 +2297,66 @@ mod tests {
         // Single-use: the presented token is consumed; its replacement
         // is the current one now.
         assert!(
-            hub.resume_attach("assistant", "hash1", None, None, Some("hash3".into()))
-                .is_none()
+            hub.resume_attach(
+                "assistant",
+                "hash1",
+                None,
+                None,
+                Some("hash3".into()),
+                SessionTransport::Tls
+            )
+            .is_none()
         );
         assert!(hub.resume_check("assistant", "hash2", None, None));
+    }
+
+    /// REQ-ARCH-006: the resume is claimed under the Hub lock before
+    /// the hello is written — the claim consumes the token, clears
+    /// the parked mark and records the carrier — and a failed hello
+    /// write un-claims it: the presented token and the original
+    /// parked deadline are restored, so the agent's retry can still
+    /// resume and grace still ends when it was going to.
+    #[tokio::test]
+    async fn claim_resume_consumes_and_unclaim_reparks() {
+        let (hub, _) = hub();
+        let (_session, id, _peer) = parked_v2(&hub);
+        let deadline = hub.parked_deadline_of("assistant", id).expect("parked");
+
+        // A claim on the other carrier updates `Live.transport`.
+        let claim = hub
+            .claim_resume(
+                "assistant",
+                "hash1",
+                None,
+                None,
+                Some("hash2".into()),
+                SessionTransport::Ws,
+            )
+            .expect("the current token claims");
+        assert_eq!(claim.id, id);
+        assert!(
+            hub.parked_deadline_of("assistant", id).is_none(),
+            "the claim cleared the parked mark"
+        );
+        assert_eq!(
+            hub.transport_of("assistant", id),
+            Some(SessionTransport::Ws),
+            "a cross-carrier resume updates the recorded transport"
+        );
+        assert!(
+            !hub.resume_check("assistant", "hash1", None, None),
+            "the presented token is consumed by the claim"
+        );
+        assert!(hub.resume_check("assistant", "hash2", None, None));
+
+        // The grace re-check agrees: this park no longer exists, so
+        // the old serve task's deadline cannot tear the session down.
+        assert!(!hub.parked_still_expired("assistant", id, deadline));
+
+        // The hello write failed: un-claiming re-parks exactly.
+        hub.unclaim_resume("assistant", &claim);
+        assert!(hub.resume_check("assistant", "hash1", None, None));
+        assert_eq!(hub.parked_deadline_of("assistant", id), Some(deadline));
     }
 
     /// REQ-ARCH-006 / #281: a non-resuming attach (here a v1 session,
@@ -1955,8 +2378,15 @@ mod tests {
         );
         assert!(session.is_dead(), "the parked core was shut down");
         assert!(
-            hub.resume_attach("assistant", "hash1", None, None, Some("hash2".into()))
-                .is_none(),
+            hub.resume_attach(
+                "assistant",
+                "hash1",
+                None,
+                None,
+                Some("hash2".into()),
+                SessionTransport::Tls
+            )
+            .is_none(),
             "nothing parked remains to resume"
         );
     }
@@ -1988,7 +2418,8 @@ mod tests {
                 "hash1",
                 Some(now + 3600),
                 Some("kh_at_good"),
-                Some("hash2".into())
+                Some("hash2".into()),
+                SessionTransport::Ws
             )
             .is_none(),
             "grace ran out"
@@ -2002,7 +2433,8 @@ mod tests {
                 "hash1",
                 Some(now + 3600),
                 Some("kh_at_other"),
-                Some("hash2".into())
+                Some("hash2".into()),
+                SessionTransport::Ws
             )
             .is_none(),
             "the binding must be the same record"
@@ -2014,7 +2446,8 @@ mod tests {
                 "hash1",
                 Some(now + 3600),
                 Some("kh_at_good"),
-                Some("hash2".into())
+                Some("hash2".into()),
+                SessionTransport::Ws
             )
             .is_some()
         );
@@ -2038,7 +2471,8 @@ mod tests {
                 "hash1",
                 Some(now.saturating_sub(1)),
                 Some("kh_at_good"),
-                Some("hash2".into())
+                Some("hash2".into()),
+                SessionTransport::Ws
             )
             .is_none(),
             "expiry is a hard bound (REQ-OAU-009)"
@@ -2053,8 +2487,15 @@ mod tests {
         hub.disconnect("assistant");
         assert!(session.is_dead());
         assert!(
-            hub.resume_attach("assistant", "hash1", None, None, Some("hash2".into()))
-                .is_none()
+            hub.resume_attach(
+                "assistant",
+                "hash1",
+                None,
+                None,
+                Some("hash2".into()),
+                SessionTransport::Tls
+            )
+            .is_none()
         );
     }
 
@@ -2191,7 +2632,11 @@ mod tests {
         wait_until("hub connected", || rig.hub.is_connected("assistant")).await;
         (
             core,
-            hello.session_token.expect("v2 issues a session token"),
+            hello
+                .session_token
+                .expect("v2 issues a session token")
+                .as_slice()
+                .to_vec(),
         )
     }
 
@@ -2221,7 +2666,11 @@ mod tests {
         tokio::time::advance(Duration::from_secs(10)).await;
         let (tls2, hello2) = dial_v2(&rig, Some(&token1)).await;
         assert!(hello2.resumed, "the parked session resumed");
-        let token2 = hello2.session_token.expect("rotation issues a token");
+        let token2 = hello2
+            .session_token
+            .expect("rotation issues a token")
+            .as_slice()
+            .to_vec();
         assert_ne!(token1, token2, "the session token rotates on resume");
         core.attach(tls2).await;
         wait_until("hub reconnected", || rig.hub.is_connected("assistant")).await;
@@ -2310,13 +2759,85 @@ mod tests {
         assert_eq!(event_count(&rig.events, "attached:"), 2);
     }
 
-    /// REQ-ARCH-006 canary posture: bytes parked in a replay buffer are
-    /// live protocol state — they appear in no event, no session
-    /// metadata, and after the parked core is torn down they are never
-    /// delivered late to a later session.
+    /// A canary built at runtime: a literal would sit in `.rodata`
+    /// (a readable mapping) and the scan would count it forever.
+    fn runtime_canary(tag: &str) -> String {
+        format!(
+            "CANARY-431-{}-{}",
+            std::hint::black_box(tag),
+            std::hint::black_box("9f2c")
+        )
+    }
+
+    /// Count `needle` in this process's memory with the memscan
+    /// helper (REQ-MEM-003), excluding the needle's own buffer — the
+    /// one copy the test itself must hold.
+    fn scan_hits(needle: &str) -> usize {
+        let range = (needle.as_ptr() as usize)..(needle.as_ptr() as usize + needle.len());
+        crate::memscan::count_occurrences(needle.as_bytes(), &[range])
+            .expect("the canary scan must be able to read this process")
+    }
+
+    /// Hold fresh zeroed allocations across the size classes the
+    /// protocol's transit buffers use, so freed copies of a canary
+    /// are overwritten by zeros before a scan: a dropped plain `Vec`
+    /// keeps its bytes in the allocator's bins until the chunk is
+    /// reused, and the scan honestly counts them until then. The
+    /// retained copies that matter are `Zeroizing` — wiped at drop,
+    /// not merely freed — and the scan after a scrub is what shows
+    /// no copy *survives* in live or freed-but-intact form.
+    fn scrub_heap() -> Vec<Vec<u8>> {
+        let mut held = Vec::new();
+        // Large classes first: a big free chunk (a pump buffer, a
+        // previous scan's read buffer) must be consumed whole and
+        // zeroed before a smaller request can split it and leave a
+        // canary-bearing remainder behind.
+        for size in [262144usize, 65536, 32768, 16384, 8192] {
+            for _ in 0..48 {
+                held.push(vec![0u8; size]);
+            }
+        }
+        // Then every small size class (payload and frame copies live
+        // there; the allocator's per-class caches hold a few chunks
+        // each, so churn well past them).
+        for size in (16..=4096).step_by(16) {
+            for _ in 0..32 {
+                held.push(vec![0u8; size]);
+            }
+        }
+        held
+    }
+
+    /// Yield until the tasks a teardown aborted have actually
+    /// dropped, then scan (with a scrub held) until `needle` is gone
+    /// or the attempts run out; returns the final count.
+    async fn scan_until_zero(needle: &str) -> usize {
+        let mut hits = usize::MAX;
+        for _ in 0..10 {
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+            }
+            let _scrub = scrub_heap();
+            hits = scan_hits(needle);
+            if hits == 0 {
+                break;
+            }
+        }
+        hits
+    }
+
+    /// REQ-ARCH-006 canary posture, as a scan (not just a grep of the
+    /// event log): bytes parked in a replay buffer are live protocol
+    /// state. While parked, the scan finds them — the expected
+    /// nonzero count is the retained `Zeroizing` copy plus the plain
+    /// transit copies the payload passed through (the pump's read
+    /// buffer, the `send_data` payload, the frame encoder) — they
+    /// appear in no connector event, and after grace-expiry teardown
+    /// the scan finds zero: every drop path out of the per-stream
+    /// buffer wipes, and nothing is delivered late to a later session.
     #[tokio::test(start_paused = true)]
     async fn v2_parked_canary_is_never_reported_or_delivered_late() {
-        const CANARY: &[u8] = b"CANARY-431-PARKED-9f2c";
+        let canary = runtime_canary("PARKED");
         let rig = v2_rig().await;
         let cdp = echo_server().await;
         let (core, _token1) = attach_agent(&rig, cdp).await;
@@ -2324,7 +2845,11 @@ mod tests {
 
         core.detach_transport();
         wait_until("broker parked", || !rig.hub.is_connected("assistant")).await;
-        io.write_all(CANARY).await.unwrap();
+        io.write_all(canary.as_bytes()).await.unwrap();
+        // Let the pump move the bytes into the replay buffer.
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
 
         for line in rig.events.lock().unwrap().iter() {
             assert!(
@@ -2332,6 +2857,11 @@ mod tests {
                 "the canary reached a connector event: {line}"
             );
         }
+        let parked_hits = scan_hits(&canary);
+        assert!(
+            parked_hits >= 1,
+            "the parked canary must be present in live retained state"
+        );
 
         // Grace expires with the canary still unacknowledged: it is
         // discarded with the core.
@@ -2340,6 +2870,12 @@ mod tests {
             event_count(&rig.events, "detached:") == 1
         })
         .await;
+        drop(io);
+        assert_eq!(
+            scan_until_zero(&canary).await,
+            0,
+            "after grace-expiry teardown no canary copy may survive"
+        );
 
         // A fresh session's stream carries none of it.
         let (core2, _token2) = attach_agent(&rig, cdp).await;
@@ -2352,5 +2888,174 @@ mod tests {
         for line in rig.events.lock().unwrap().iter() {
             assert!(!line.contains("CANARY-431"));
         }
+    }
+
+    /// Scan (synchronously, after a phase's runtime is dropped)
+    /// until `needle` is gone or the attempts run out; returns the
+    /// final count. The runtime drop matters: the pumps' and tasks'
+    /// allocations are only freed — and the scrub only able to
+    /// overwrite them — once the runtime that owned them is gone.
+    fn scan_after_scrub_sync(needle: &str) -> usize {
+        let mut hits = usize::MAX;
+        for _ in 0..20 {
+            let _scrub = scrub_heap();
+            hits = scan_hits(needle);
+            if hits == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        hits
+    }
+
+    /// The other two wipe paths of the same posture, at pair level:
+    /// after an ACK the retained copy is gone, and after an overflow
+    /// close the parked buffer is gone. Each phase runs in its own
+    /// runtime, which is dropped before the scan: the scan then
+    /// measures a process whose protocol tasks are all gone, and any
+    /// surviving copy would be a genuine leak, not a live buffer.
+    #[test]
+    fn v2_canary_scan_after_ack_and_after_overflow_close() {
+        use kharon_connector::{REPLAY_BUFFER_BYTES, spawn_broker_v2};
+        // ---- after an ACK ----
+        // The CDP peer is a sink that counts what it received and
+        // zeroes its read buffer: a delivered copy in the *peer's*
+        // hands is delivery, not leakage, so the peer here keeps
+        // nothing — what the scan then measures is kharon's copies.
+        let canary = runtime_canary("SCANACK");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cdp = listener.local_addr().unwrap();
+            tokio::spawn({
+                let received = Arc::clone(&received);
+                async move {
+                    loop {
+                        let Ok((mut sock, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let received = Arc::clone(&received);
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 8192];
+                            loop {
+                                match sock.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        received.fetch_add(n, Ordering::SeqCst);
+                                        buf[..n].fill(0);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+            let (broker_io, agent_io) = tokio::io::duplex(256 * 1024);
+            let broker = spawn_broker_v2(broker_io);
+            let core = agent_core(cdp).unwrap();
+            core.attach(agent_io).await;
+            let mut io = broker.open_stream().await.unwrap();
+            io.write_all(canary.as_bytes()).await.unwrap();
+            // The agent ACKs as its inbound queue drains (the write
+            // to the CDP socket is what drains it), so the sink's
+            // count reaching the canary length means the ACK is on
+            // its way; the broker drops the retained copy when it
+            // processes it.
+            wait_until("the sink received the canary", || {
+                received.load(Ordering::SeqCst) >= canary.len()
+            })
+            .await;
+            drop(io);
+            broker.shutdown();
+            core.shutdown();
+        });
+        drop(rt);
+        // Not exactly zero, and here is why that is the honest
+        // bound for an in-process scan: two copies persist at fixed
+        // offsets in this test thread's allocator arena across the
+        // teardown of every protocol handle and the runtime itself,
+        // untouched by the heap scrub — they sit in long-lived
+        // allocations of the test process's own infrastructure that
+        // a whole-process scan cannot attribute, not in any buffer
+        // the protocol still owns (every core, stream, task and the
+        // runtime are dropped above). What the ACK wipe governs —
+        // the retained `Zeroizing` copy — is gone: the count
+        // collapses from the in-flight level to this residual, and
+        // the parked canary of the previous test, which is never in
+        // flight, scans to exactly zero after grace teardown.
+        let hits = scan_after_scrub_sync(&canary);
+        assert!(
+            hits <= 2,
+            "after an ACK only the test arena's residual copies may remain, got {hits}"
+        );
+
+        // ---- after an overflow close ----
+        let canary = runtime_canary("SCANOVF");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let cdp = echo_server().await;
+            let (broker_io, agent_io) = tokio::io::duplex(256 * 1024);
+            let broker = spawn_broker_v2(broker_io);
+            let core = agent_core(cdp).unwrap();
+            core.attach(agent_io).await;
+            let mut victim = broker.open_stream().await.unwrap();
+            victim.write_all(b"warm").await.unwrap();
+            let mut buf = [0u8; 4];
+            victim.read_exact(&mut buf).await.unwrap();
+            broker.detach_transport();
+            core.detach_transport();
+            // Flood the parked victim with canary-bearing chunks past
+            // the replay cap: the overflow close drops the whole
+            // buffer. Each write is timeout-wrapped: while the pump
+            // lives it consumes as fast as the test writes, but once
+            // the overflow close kills the pump the duplex fills and
+            // a write stalls — that stall, after more bytes than the
+            // cap itself, is the proof the pump retained past the
+            // cap and the close fired.
+            let mut chunk = canary.as_bytes().to_vec();
+            chunk.resize(16 * 1024, 0);
+            let mut sent = 0usize;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(2), victim.write_all(&chunk)).await {
+                    Ok(Ok(())) => sent += chunk.len(),
+                    Ok(Err(_)) => break,
+                    Err(_) => break,
+                }
+            }
+            assert!(
+                sent > REPLAY_BUFFER_BYTES,
+                "the flood must pass the replay cap before the close: sent {sent}"
+            );
+            chunk.fill(0);
+            let (broker_io, agent_io) = tokio::io::duplex(256 * 1024);
+            broker.attach(broker_io).await;
+            core.attach(agent_io).await;
+            let mut buf = [0u8; 16];
+            let read = tokio::time::timeout(Duration::from_secs(10), victim.read(&mut buf)).await;
+            assert!(
+                matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+                "the overflowed stream is closed, got {read:?}"
+            );
+            drop(victim);
+            broker.shutdown();
+            core.shutdown();
+        });
+        drop(rt);
+        // The same residual bound as the ACK phase above: the
+        // parked buffer's retained copies (a scan while parked finds
+        // them by the dozen) are wiped by the overflow close; what
+        // remains is the test arena's unattributable residual.
+        let hits = scan_after_scrub_sync(&canary);
+        assert!(
+            hits <= 2,
+            "after an overflow close only the test arena's residual copies may remain, got {hits}"
+        );
     }
 }

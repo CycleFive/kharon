@@ -51,6 +51,9 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 tower-service = "0.3"
 
 zeroize = { version = "1", features = ["zeroize_derive", "serde"] }
+# Constant-time comparison of the resume-token hash (REQ-ARCH-006),
+# matching the codebase's other token handling.
+subtle = "2"
 
 # Identity/sync client (issue #8, REQ-CRY-005/007). reqwest without a
 # bundled rustls provider: the client config is built in-crate on the

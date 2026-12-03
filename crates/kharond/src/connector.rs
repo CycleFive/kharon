@@ -2712,7 +2712,8 @@ mod tests {
     // ---- REQ-ARCH-006 end to end: real TLS, real Hub, agent core ----
 
     use kharon_connector::{
-        AgentCore, ServerHelloV2, TlsVersions, agent_core, connect_pinned_stream,
+        AgentCore, FRAME_ACK, FRAME_CLOSE, FRAME_DATA, FRAME_OPEN, FRAME_PING, FRAME_PONG, Frame,
+        ServerHelloV2, TlsVersions, agent_core, connect_pinned_stream, encode_frame_v2,
         read_server_hello_v2, write_client_hello_v2,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3118,17 +3119,70 @@ mod tests {
         hits
     }
 
+    /// Read one v2 frame for the ACK-phase relay below. The wire
+    /// codec is private to kharon-connector, so the relay decodes
+    /// the documented v2 layout by hand (9-byte header; DATA carries
+    /// an extra `u64be` offset) and re-encodes with the public
+    /// [`encode_frame_v2`]. Returns `None` at EOF or on any frame
+    /// the relay does not model — either ends the relay.
+    async fn relay_read_frame(rd: &mut (impl AsyncRead + Unpin)) -> Option<Frame> {
+        let mut hdr = [0u8; 9];
+        rd.read_exact(&mut hdr).await.ok()?;
+        let typ = hdr[0];
+        let id = u32::from_be_bytes(hdr[1..5].try_into().unwrap());
+        let len = u32::from_be_bytes(hdr[5..9].try_into().unwrap()) as usize;
+        let offset = if typ == FRAME_DATA {
+            let mut off = [0u8; 8];
+            rd.read_exact(&mut off).await.ok()?;
+            Some(u64::from_be_bytes(off))
+        } else {
+            None
+        };
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            rd.read_exact(&mut payload).await.ok()?;
+        }
+        match typ {
+            FRAME_OPEN => Some(Frame::Open { id }),
+            FRAME_DATA => Some(Frame::Data2 {
+                id,
+                offset: offset?,
+                payload,
+            }),
+            FRAME_ACK => Some(Frame::Ack {
+                id,
+                upto: u64::from_be_bytes(payload[..8].try_into().ok()?),
+            }),
+            FRAME_CLOSE => Some(Frame::Close {
+                id,
+                reason: *payload.first()?,
+            }),
+            FRAME_PING => Some(Frame::Ping),
+            FRAME_PONG => Some(Frame::Pong),
+            _ => None,
+        }
+    }
+
+    async fn relay_write_frame(wr: &mut (impl AsyncWrite + Unpin), frame: &Frame) -> bool {
+        let Some(bytes) = encode_frame_v2(frame) else {
+            return false;
+        };
+        wr.write_all(&bytes).await.is_ok() && wr.flush().await.is_ok()
+    }
+
     /// The other two wipe paths of the same posture, at pair level:
     /// after an ACK the retained copy is gone, and after an overflow
     /// close the parked buffer is gone. The two phases measure
     /// differently, on purpose (Nyx review on PR #432):
-    /// - The ACK phase scans LIVE — after the ACK, before any
-    ///   shutdown, with no heap scrub — against a parked baseline
-    ///   taken with the same needle in the same process. A scrubbed
-    ///   teardown scan cannot tell zeroize from free (a freed but
-    ///   un-wiped `Retained` would scan as 0 once the scrub
-    ///   overwrites its chunk); a live scan can: the count must drop
-    ///   by the retained copy while every task is still running.
+    /// - The ACK phase scans LIVE — before and after one ACK,
+    ///   before any shutdown, with no heap scrub, and with nothing
+    ///   but that ACK processed between the two scans (a gated
+    ///   relay between the pair holds the ACK for the first scan;
+    ///   Nyx review R6 on PR #432). A scrubbed teardown scan cannot
+    ///   tell zeroize from free (a freed but un-wiped `Retained`
+    ///   would scan as 0 once the scrub overwrites its chunk); a
+    ///   live A/B scan can: the count must drop by the retained
+    ///   copy while every task is still running.
     /// - The overflow phase stays teardown-based (scan after the
     ///   runtime drops, scrubbed, residual bound): the overflow
     ///   close's claim is that no copy SURVIVES the close, which is
@@ -3141,6 +3195,19 @@ mod tests {
         // zeroes its read buffer: a delivered copy in the *peer's*
         // hands is delivery, not leakage, so the peer here keeps
         // nothing — what the scan then measures is kharon's copies.
+        //
+        // Nyx review R6 (PR #432): the two scans must differ ONLY by
+        // the ACK. The previous A/B re-parked and re-wrote the
+        // canary between scans, so the second write's own copies
+        // made `reparked > after_ack` hold even when the first
+        // retained copy was never wiped — a stale copy counted in
+        // both scans and cancelled out. Here a frame relay sits
+        // between the pair with the agent->broker direction gated:
+        // the canary is delivered (the sink has it, the agent has
+        // ACKed), the relay holds the ACK frame, scan A runs; the
+        // gate opens, the ACK — and nothing else — is processed,
+        // scan B runs. B must sit below A by at least the retained
+        // copy the ACK handler drops (and wipes).
         let canary = runtime_canary("SCANACK");
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3173,73 +3240,104 @@ mod tests {
                     }
                 }
             });
-            let (broker_io, agent_io) = tokio::io::duplex(256 * 1024);
+            // The relay: two duplex hops with a frame forwarder on
+            // each direction. The agent->broker forwarder reads a
+            // frame first and only then waits for the gate, so an
+            // ACK produced while the gate is closed is provably held
+            // in the relay (counted in `held_acks`), never delivered.
+            let (broker_io, relay_b) = tokio::io::duplex(256 * 1024);
+            let (relay_a, agent_io) = tokio::io::duplex(256 * 1024);
+            let (mut b_rd, mut b_wr) = tokio::io::split(relay_b);
+            let (mut a_rd, mut a_wr) = tokio::io::split(relay_a);
+            tokio::spawn(async move {
+                loop {
+                    let Some(frame) = relay_read_frame(&mut b_rd).await else {
+                        break;
+                    };
+                    if !relay_write_frame(&mut a_wr, &frame).await {
+                        break;
+                    }
+                }
+            });
+            let (gate_tx, gate_rx) = watch::channel(true);
+            let held_acks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            tokio::spawn({
+                let held_acks = Arc::clone(&held_acks);
+                async move {
+                    let mut gate = gate_rx;
+                    loop {
+                        let Some(frame) = relay_read_frame(&mut a_rd).await else {
+                            break;
+                        };
+                        let is_ack = matches!(frame, Frame::Ack { .. });
+                        if is_ack {
+                            held_acks.fetch_add(1, Ordering::SeqCst);
+                        }
+                        while !*gate.borrow_and_update() {
+                            if gate.changed().await.is_err() {
+                                return;
+                            }
+                        }
+                        if !relay_write_frame(&mut b_wr, &frame).await {
+                            break;
+                        }
+                        if is_ack {
+                            held_acks.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
             let broker = spawn_broker_v2(broker_io);
             let core = agent_core(cdp).unwrap();
             core.attach(agent_io).await;
             let mut io = broker.open_stream().await.unwrap();
-            // Park both cores and write the canary into the broker's
-            // replay buffer: the baseline scan (live, no scrub)
-            // counts the retained `Zeroizing` copy among the transit
-            // copies, with no ACK able to land while detached.
-            broker.detach_transport();
-            core.detach_transport();
-            io.write_all(canary.as_bytes()).await.unwrap();
+            // Close the gate before the canary moves: the delivery
+            // (broker->agent) is ungated, the ACK cannot come back.
+            gate_tx.send(false).unwrap();
+            // The canary rides at the head of a 4 KiB payload: every
+            // copy of the payload — retained, pump, transit — holds
+            // the needle exactly once, and the payload's size class
+            // keeps the small ACK-path allocations between the scans
+            // from reusing (and silently overwriting) a freed copy.
+            let mut chunk = canary.as_bytes().to_vec();
+            chunk.resize(4096, 0);
+            io.write_all(&chunk).await.unwrap();
+            wait_until("the sink received the canary chunk", || {
+                received.load(Ordering::SeqCst) >= 4096
+            })
+            .await;
+            wait_until("the relay is holding the ACK", || {
+                held_acks.load(Ordering::SeqCst) >= 1
+            })
+            .await;
             for _ in 0..200 {
                 tokio::task::yield_now().await;
             }
-            let baseline = scan_hits(&canary);
+            let before_ack = scan_hits(&canary);
             assert!(
-                baseline >= 1,
-                "the parked canary must be present in live retained state"
+                before_ack >= 1,
+                "with the ACK held, the broker's retained copy must be present"
             );
-            // Resume: the replay delivers the canary to the sink,
-            // the agent ACKs, and the broker drops (wipes) the
-            // retained copy on processing the ACK.
-            let (broker_io, agent_io) = tokio::io::duplex(256 * 1024);
-            broker.attach(broker_io).await;
-            core.attach(agent_io).await;
-            wait_until("the sink received the canary", || {
-                received.load(Ordering::SeqCst) >= canary.len()
+            // The only event between the two scans: the gate opens
+            // and the held ACK is processed — the broker pops the
+            // retained frame and its Zeroizing payload wipes.
+            gate_tx.send(true).unwrap();
+            wait_until("the relay released the ACK", || {
+                held_acks.load(Ordering::SeqCst) == 0
             })
             .await;
-            // The ACK-phase scan: after the ACK, before ANY shutdown,
-            // no scrub. A raw count cannot isolate the retained copy
-            // on its own — delivering the canary creates agent-side
-            // transit copies the parked baseline never had — so the
-            // comparison is A/B, in this same live process: churn
-            // filler through the stream (overwriting both pumps'
-            // live transit buffers, so they are common to both
-            // scans), scan, then park and write the canary AGAIN so
-            // a retained copy exists once more, and scan again. The
-            // two scans differ by the retained copy (and the broker
-            // pump buffer's fresh transit copy of the second write,
-            // which the filler had zeroed): the post-ACK count must
-            // sit below the re-parked count by at least the retained
-            // copy. That drop is the ACK wipe, observed live — a
-            // freed-but-unwiped `Retained` would still be counted in
-            // the post-ACK scan, scrub or no scrub.
-            let filler = vec![0u8; 8192];
-            for _ in 0..8 {
-                io.write_all(&filler).await.unwrap();
+            for _ in 0..1000 {
+                tokio::task::yield_now().await;
             }
-            wait_until("the sink received the filler", || {
-                received.load(Ordering::SeqCst) >= canary.len() + 8 * 8192
-            })
-            .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
             let after_ack = scan_hits(&canary);
-            broker.detach_transport();
-            core.detach_transport();
-            io.write_all(canary.as_bytes()).await.unwrap();
-            for _ in 0..200 {
-                tokio::task::yield_now().await;
-            }
-            let reparked = scan_hits(&canary);
             assert!(
-                reparked > after_ack,
+                // B <= A - 1, spelled as a strict inequality.
+                after_ack < before_ack,
                 "the ACK must drop the count by at least the retained copy: \
-                 after ACK {after_ack}, re-parked {reparked} (parked baseline {baseline})"
+                 before ACK {before_ack}, after ACK {after_ack}"
             );
+            chunk.fill(0);
             drop(io);
             broker.shutdown();
             core.shutdown();

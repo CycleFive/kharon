@@ -1450,8 +1450,15 @@ async fn serve_v2<S>(
     // The resume, if any, was already claimed under the Hub lock
     // before the server hello was written (see `write_ok`): attach to
     // the claimed core. A core that died in between refuses the
-    // attach and hands the transport back, and this attach falls
-    // through to a normal new session on it.
+    // attach and hands the transport back — and then this attach must
+    // NOT fall through to a fresh session on the same transport: the
+    // agent was already told `resumed=true`, so it kept its old core,
+    // and a fresh broker core under it would allocate the same stream
+    // ids against the agent's live ones. Close the transport instead
+    // (dropping it here does exactly that): the agent redials, and
+    // that dial — the claimed core being dead and its entry torn down
+    // by its own serve task — starts a session that is not resumed,
+    // with both sides' cores fresh together.
     let mut tls = Some(tls);
     let claimed = match claim {
         Some(claim) => {
@@ -1464,10 +1471,7 @@ async fn serve_v2<S>(
             } = claim;
             match session.try_attach(tls.take().expect("tls present")).await {
                 Ok(epoch) => Some((session, id, since, replaced, epoch)),
-                Err(returned) => {
-                    tls = Some(returned);
-                    None
-                }
+                Err(_returned) => return,
             }
         }
         None => None,
@@ -2357,6 +2361,104 @@ mod tests {
         hub.unclaim_resume("assistant", &claim);
         assert!(hub.resume_check("assistant", "hash1", None, None));
         assert_eq!(hub.parked_deadline_of("assistant", id), Some(deadline));
+    }
+
+    /// REQ-ARCH-006 (Duet review, PR #432): a resume was claimed and
+    /// the hello said `resumed=true`, but the claimed core died
+    /// before `serve_v2` could attach to it. Serving a FRESH core on
+    /// that transport would collide with the agent's kept core (the
+    /// agent was told the session resumed, so it kept its stream
+    /// state), so `serve_v2` closes the transport instead: no new
+    /// session is inserted, and the agent redials into a session that
+    /// is not resumed.
+    #[tokio::test]
+    async fn serve_v2_claimed_core_dead_before_attach_closes_the_transport() {
+        use kharon_connector::{TlsVersions, connect_pinned_stream, server_config_from_pem_with};
+        let (hub, _) = hub();
+        let hub = Arc::new(hub);
+        let (session, id, _peer) = parked_v2(&hub);
+        let claim = hub
+            .claim_resume(
+                "assistant",
+                "hash1",
+                None,
+                None,
+                Some("hash2".into()),
+                SessionTransport::Tls,
+            )
+            .expect("the parked session claims");
+        // The claimed core dies after the claim — a non-resuming
+        // attach or an owner disconnect landing in between.
+        session.shutdown();
+        assert!(session.is_dead());
+
+        // A real TLS pair over a duplex: `serve_v2` gets the server
+        // half, the test holds the agent half.
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pin = kharon_connector::pin_of_der(certified.cert.der());
+        let server_cfg = server_config_from_pem_with(
+            certified.cert.pem().as_bytes(),
+            certified.key_pair.serialize_pem().as_bytes(),
+            TlsVersions::Tls13Only,
+        )
+        .unwrap();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let serve = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            async move {
+                let tls = TlsAcceptor::from(server_cfg)
+                    .accept(server_io)
+                    .await
+                    .unwrap();
+                serve_v2(
+                    tls,
+                    peer,
+                    SessionTransport::Tls,
+                    hub,
+                    "assistant".into(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(claim),
+                    None,
+                )
+                .await;
+            }
+        });
+        let mut client = connect_pinned_stream("localhost", pin, client_io, TlsVersions::Tls13Only)
+            .await
+            .unwrap();
+
+        // `serve_v2` returns promptly: it closed the transport rather
+        // than serving a fresh session on it (a fresh session would
+        // be served until it closed, so this would time out).
+        tokio::time::timeout(Duration::from_secs(5), serve)
+            .await
+            .expect("serve_v2 must close the transport, not serve a fresh core")
+            .unwrap();
+        // The peer sees the close.
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("the close reaches the peer");
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "the transport is closed, got {read:?}"
+        );
+        // No fresh session was inserted: the Hub's only entry is
+        // still the claimed (dead) one — its own serve task tears it
+        // down — and nothing is connected.
+        assert!(!hub.is_connected("assistant"));
+        {
+            let map = hub.sessions.lock().unwrap();
+            let live = map
+                .get("assistant")
+                .expect("the claimed entry remains for its own serve task");
+            assert_eq!(live.id, id);
+            assert!(live.session.is_dead());
+        }
     }
 
     /// REQ-ARCH-006 / #281: a non-resuming attach (here a v1 session,

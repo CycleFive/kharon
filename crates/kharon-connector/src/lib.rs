@@ -85,6 +85,16 @@
 //!   parked case. On a
 //!   resume both sides replay their unacknowledged suffix; duplicates
 //!   (whose ACK was lost) are dropped by offset.
+//! - **Close idempotence.** A stream's CLOSE is replay state, re-sent
+//!   on every attach until the peer's answering CLOSE lands — but the
+//!   answer itself is not: a side removes its slot once its answering
+//!   CLOSE has been handed to a sender, and a dying transport can
+//!   lose exactly that write. So on v2 a CLOSE for an unknown stream
+//!   id is answered statelessly with [`CLOSE_GONE`], which is itself
+//!   never answered: the closer's replayed CLOSE gets its answer on
+//!   the next attach, its `local_closed` slot is removed by the
+//!   `CLOSE_GONE`, and no slot leaks however many drops lose the
+//!   answer (Nyx review R7, PR #432).
 //! - **Parking and grace.** A drop parks the core for
 //!   [`GRACE_WINDOW`] (30 s) from the broker's detection of the drop.
 //!   Detection is bounded by [`IDLE_TIMEOUT`], so the real stall bound
@@ -322,6 +332,13 @@ pub const CLOSE_RESET: u8 = 2;
 /// v2 only: the stream's replay buffer overflowed; that stream alone
 /// closes (REQ-ARCH-006).
 pub const CLOSE_REPLAY_OVERFLOW: u8 = 3;
+/// v2 only: the sender has no stream slot for the id a CLOSE named —
+/// the stateless answer to a CLOSE whose own answering CLOSE was lost
+/// in a transport drop (REQ-ARCH-006, Nyx review R7 on PR #432). It is
+/// itself never answered: a `CLOSE_GONE` for an unknown id is ignored,
+/// a slot that already closed its side is removed by it, and an open
+/// slot treats it as a first CLOSE.
+pub const CLOSE_GONE: u8 = 4;
 
 /// How long a dropped v2 session core is parked for a resume, from the
 /// broker's detection of the drop (REQ-ARCH-006). The real stall bound

@@ -27,9 +27,9 @@ use zeroize::Zeroizing;
 use crate::devtools::CdpTarget;
 use crate::frame::{Frame, FrameError, read_frame, read_frame_v2, write_frame, write_frame_v2};
 use crate::{
-    ACK_COALESCE_BYTES, CLOSE_DIAL_FAILED, CLOSE_NORMAL, CLOSE_REPLAY_OVERFLOW, CLOSE_RESET,
-    DIAL_TIMEOUT, DUPLEX_BYTES, MAX_STREAMS, OUTBOX_QUEUE, PING_INTERVAL, REPLAY_BUFFER_BYTES,
-    STREAM_QUEUE, WIRE_VERSION, WIRE_VERSION_V2,
+    ACK_COALESCE_BYTES, CLOSE_DIAL_FAILED, CLOSE_GONE, CLOSE_NORMAL, CLOSE_REPLAY_OVERFLOW,
+    CLOSE_RESET, DIAL_TIMEOUT, DUPLEX_BYTES, MAX_STREAMS, OUTBOX_QUEUE, PING_INTERVAL,
+    REPLAY_BUFFER_BYTES, STREAM_QUEUE, WIRE_VERSION, WIRE_VERSION_V2,
 };
 
 /// The byte stream the broker's CDP client reads and writes.
@@ -255,9 +255,11 @@ struct StreamState {
     /// a CLOSE queued onto a transport that dies before the peer
     /// reads it is owed again on the next attach, exactly like the
     /// retained data (Duet review, PR #432). The slot's removal (the
-    /// peer's own CLOSE, or teardown) is what ends the obligation;
-    /// duplicates are harmless, as the peer ignores an unknown id
-    /// and ids are never reused.
+    /// peer's own CLOSE, its stateless `CLOSE_GONE` answer to a
+    /// replayed CLOSE for a slot it no longer has, or teardown) is
+    /// what ends the obligation; ids are never reused, so a replayed
+    /// CLOSE can never name a different stream (Nyx review R7,
+    /// PR #432).
     pending_close: Option<u8>,
 }
 
@@ -1159,9 +1161,10 @@ impl Inner {
         // dead transport and nowhere else. Unlike a data frame, which
         // is retained and so replays anyway, an unrecorded CLOSE would
         // be lost outright and the peer's slot would hang open until
-        // the session ends. A duplicate CLOSE is harmless: the peer's
-        // CLOSE handler ignores an id it does not know, and stream ids
-        // are never reused.
+        // the session ends. A duplicate CLOSE is harmless: stream ids
+        // are never reused, and a CLOSE for an id the peer no longer
+        // has is answered with `CLOSE_GONE`, which removes this slot
+        // if the duplicate was this side's own replayed CLOSE (R7).
         //
         // The one exception is a stream the peer has already closed
         // (Nyx review R5, PR #432): this CLOSE is the *answer* to the
@@ -1176,7 +1179,11 @@ impl Inner {
         // took the answer (parked, or a replay is still gated), the
         // slot stays: the next attach's replay queues the CLOSE from
         // `pending_close` and removes the slot then (see
-        // `replay_on_attach`).
+        // `replay_on_attach`). And if the handed-to-a-sender answer
+        // below is the one a dying transport loses, the peer's
+        // replayed CLOSE on the next attach finds no slot here and
+        // is answered with `CLOSE_GONE` instead, which removes the
+        // peer's slot then (Nyx review R7, PR #432).
         let (immediate, both_closed) = {
             let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
             match streams.get_mut(&id) {
@@ -1231,6 +1238,26 @@ impl Inner {
         let out = self.out.clone();
         tokio::spawn(async move {
             let _ = out.send(Frame::Ack { id, upto }).await;
+        });
+    }
+
+    /// Answer a CLOSE for an unknown stream id with a stateless
+    /// `CLOSE_GONE` (REQ-ARCH-006, Nyx review R7 on PR #432), queued
+    /// reliably like an ACK: the transport reader must not stall on
+    /// the outbox, and a `try_send` drop would re-strand the peer's
+    /// `local_closed` slot until its next replayed CLOSE — which is
+    /// exactly the leak this answer exists to end, just deferred one
+    /// attach. If the transport dies before the queued send lands,
+    /// the peer's replay on the next attach is answered again.
+    fn queue_close_gone(&self, id: u32) {
+        let out = self.out.clone();
+        tokio::spawn(async move {
+            let _ = out
+                .send(Frame::Close {
+                    id,
+                    reason: CLOSE_GONE,
+                })
+                .await;
         });
     }
 
@@ -1461,20 +1488,45 @@ async fn handle_frame(inner: &Arc<Inner>, frame: Frame) -> Result<(), FrameError
             // sends this side's own CLOSE behind its tail. The slot
             // is removed once it is closed from both sides (in
             // `end_stream` or in the replay that queues the answer).
+            //
+            // R7 (Nyx review, PR #432): that removal-on-answer is
+            // itself lossy — handed to a sender is not delivered, and
+            // a transport drop can lose exactly the answering CLOSE.
+            // The closer still holds its `local_closed` slot and
+            // replays its CLOSE on every attach (above), but the
+            // answerer has no slot left to answer *from*. So a CLOSE
+            // for an unknown id is now answered statelessly with
+            // `CLOSE_GONE`: a `local_closed` slot receiving it is
+            // removed (the `Remove` arm — any reason, `CLOSE_GONE`
+            // included), an open slot treats it as a first CLOSE
+            // (the `Answer` arm), and an unknown id ignores it, so
+            // the answer is never itself answered and cannot
+            // ping-pong. The answer is idempotent across any number
+            // of drops, the same way the replayed CLOSE is.
             enum CloseAct {
-                /// Unknown id, or a duplicate CLOSE for a slot whose
-                /// pump is already ending it: nothing to do.
+                /// A duplicate CLOSE for a slot whose pump is already
+                /// ending it, or a `CLOSE_GONE` for an unknown id:
+                /// nothing to do.
                 Ignore,
                 /// Both sides closed: take the slot out.
                 Remove,
                 /// First CLOSE: peer-closed is marked and the
                 /// inbound queue is closed; the pump answers.
                 Answer,
+                /// Unknown id, and not itself a `CLOSE_GONE`: answer
+                /// statelessly with `CLOSE_GONE`.
+                Gone,
             }
             let act = {
                 let mut streams = inner.streams.lock().unwrap_or_else(|p| p.into_inner());
                 match streams.get_mut(&id) {
-                    None => CloseAct::Ignore,
+                    None => {
+                        if reason == CLOSE_GONE {
+                            CloseAct::Ignore
+                        } else {
+                            CloseAct::Gone
+                        }
+                    }
                     Some(slot) => {
                         if let Some(ack) = slot.ack.take() {
                             let _ = ack.send(Err(reason));
@@ -1495,6 +1547,9 @@ async fn handle_frame(inner: &Arc<Inner>, frame: Frame) -> Result<(), FrameError
             };
             if matches!(act, CloseAct::Remove) {
                 inner.remove_stream(id);
+            }
+            if matches!(act, CloseAct::Gone) {
+                inner.queue_close_gone(id);
             }
             Ok(())
         }
@@ -2327,6 +2382,256 @@ mod tests {
         assert_eq!(got, b"tail-from-chromium");
         drop(io);
         wait_both_maps_empty(&pair, "a CDP close that landed while parked").await;
+        pair.broker.shutdown();
+        pair.core.shutdown();
+    }
+
+    // ---- R7 (Nyx review, PR #432): an answering CLOSE lost in a
+    // transport drop must not strand the closer's slot ----
+
+    /// One direction of a frame-aware relay: forwards v2 frames,
+    /// swallowing the first CLOSE if `drop_first_close` is set. That
+    /// is exactly a transport drop that loses the answering CLOSE —
+    /// the answer was handed to a live sender (so the answerer
+    /// removed its slot), and it never arrived.
+    async fn relay_direction<R, W>(mut from: R, mut to: W, drop_first_close: bool)
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut dropped = !drop_first_close;
+        loop {
+            let frame = match read_frame_v2(&mut from).await {
+                Ok(frame) => frame,
+                Err(_) => break,
+            };
+            if !dropped && matches!(frame, Frame::Close { .. }) {
+                dropped = true;
+                continue;
+            }
+            if write_frame_v2(&mut to, &frame).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// A relay pair (broker end, agent end, relay tasks) that drops
+    /// the first CLOSE in each direction as flagged.
+    fn close_dropping_relay(
+        drop_broker_to_agent: bool,
+        drop_agent_to_broker: bool,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        Vec<JoinHandle<()>>,
+    ) {
+        let (broker_io, relay_b) = tokio::io::duplex(256 * 1024);
+        let (relay_a, agent_io) = tokio::io::duplex(256 * 1024);
+        let (rb_r, rb_w) = tokio::io::split(relay_b);
+        let (ra_r, ra_w) = tokio::io::split(relay_a);
+        let t1 = tokio::spawn(relay_direction(rb_r, ra_w, drop_broker_to_agent));
+        let t2 = tokio::spawn(relay_direction(ra_r, rb_w, drop_agent_to_broker));
+        (broker_io, agent_io, vec![t1, t2])
+    }
+
+    async fn wait_map_len(inner: &Inner, n: usize, what: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let len = streams_len(inner);
+            if len == n {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stream map never reached {n} waiting for {what}: at {len}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Both sides' replay buffers drained: nothing unacknowledged is
+    /// left to save a stranded slot via the data-reset path on the
+    /// resume (Nyx's R7 precondition — the ACKed case is the leak).
+    async fn wait_unacked_empty(broker: &Inner, agent: &Inner) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let empty = |inner: &Inner| {
+                inner
+                    .streams
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .values()
+                    .all(|s| s.state.unacked.is_empty())
+            };
+            if empty(broker) && empty(agent) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "unacked frames never settled on both sides"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// REQ-ARCH-006 (Nyx review R7, PR #432): a CLOSE for an unknown
+    /// id is answered statelessly with `CLOSE_GONE`, and a
+    /// `CLOSE_GONE` for an unknown id is itself never answered — no
+    /// ping-pong.
+    #[tokio::test]
+    async fn req_arch_006_close_for_unknown_id_answered_close_gone_never_answered() {
+        let inner = make_inner_v(Role::Broker, WIRE_VERSION_V2);
+        let (transport, mut peer) = tokio::io::duplex(64 * 1024);
+        inner.attach_transport(transport).unwrap();
+        inner.replay_on_attach().await;
+        write_frame_v2(
+            &mut peer,
+            &Frame::Close {
+                id: 9,
+                reason: CLOSE_NORMAL,
+            },
+        )
+        .await
+        .unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(10), read_frame_v2(&mut peer))
+            .await
+            .expect("the CLOSE_GONE answer timed out")
+            .unwrap();
+        assert_eq!(
+            answer,
+            Frame::Close {
+                id: 9,
+                reason: CLOSE_GONE
+            },
+            "a CLOSE for an unknown id is answered with CLOSE_GONE"
+        );
+        write_frame_v2(
+            &mut peer,
+            &Frame::Close {
+                id: 10,
+                reason: CLOSE_GONE,
+            },
+        )
+        .await
+        .unwrap();
+        let unanswered =
+            tokio::time::timeout(Duration::from_millis(300), read_frame_v2(&mut peer)).await;
+        assert!(
+            unanswered.is_err(),
+            "a CLOSE_GONE for an unknown id must never be answered"
+        );
+        inner.fail_all();
+    }
+
+    /// REQ-ARCH-006 (Nyx review R7, PR #432): broker-initiated
+    /// closes whose answering CLOSE is lost in a drop, repeated
+    /// `MAX_STREAMS + 1` times. Before the fix each one stranded the
+    /// broker's `local_closed` slot for good — the agent had removed
+    /// its slot when it handed the answer to the (dying) transport
+    /// and ignored the replayed CLOSE for the unknown id — and the
+    /// loop's last opens failed `TooManyStreams`. Now the resume
+    /// replays the CLOSE, the agent answers `CLOSE_GONE` statelessly,
+    /// and both maps end empty after every iteration.
+    #[tokio::test]
+    async fn req_arch_006_broker_close_answer_lost_in_drop_recovers_after_resume() {
+        let cdp = echo_listener().await;
+        let (b_io, a_io, mut relay) = close_dropping_relay(false, true);
+        let broker = spawn_broker_v2(b_io);
+        let core = agent_core(cdp).unwrap();
+        let pair = InternalPair {
+            broker_inner: Arc::clone(&broker.inner),
+            agent_inner: Arc::clone(&core.inner),
+            broker,
+            core,
+        };
+        pair.core.attach(a_io).await;
+        for i in 0..MAX_STREAMS + 1 {
+            if i > 0 {
+                let (b_io, a_io, r) = close_dropping_relay(false, true);
+                relay = r;
+                pair.broker.attach(b_io).await;
+                pair.core.attach(a_io).await;
+            }
+            let mut io = pair
+                .broker
+                .open_stream()
+                .await
+                .unwrap_or_else(|e| panic!("open #{i} failed: {e}"));
+            io.write_all(b"x").await.unwrap();
+            let mut buf = [0u8; 1];
+            io.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"x");
+            wait_unacked_empty(&pair.broker_inner, &pair.agent_inner).await;
+            drop(io);
+            // The agent answers and removes its slot; the relay
+            // swallows the answer, so the broker's slot is stranded
+            // until the resume — the R7 leak, reproduced.
+            wait_map_len(&pair.agent_inner, 0, "the agent to answer its close").await;
+            assert_eq!(
+                streams_len(&pair.broker_inner),
+                1,
+                "the broker slot must be stranded before the resume"
+            );
+            for task in relay.drain(..) {
+                task.abort();
+            }
+            pair.broker.detach_transport();
+            pair.core.detach_transport();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let (b2, a2) = tokio::io::duplex(256 * 1024);
+            pair.broker.attach(b2).await;
+            pair.core.attach(a2).await;
+            wait_both_maps_empty(&pair, "a broker close whose answer was lost").await;
+        }
+        pair.broker.shutdown();
+        pair.core.shutdown();
+    }
+
+    /// REQ-ARCH-006 (Nyx review R7, PR #432): the same lost answer in
+    /// the other direction — a CDP-initiated close, the broker's
+    /// answering CLOSE swallowed by the relay. The agent's slot is
+    /// the stranded one (unbounded on that side); the resume's
+    /// replayed CLOSE draws the broker's stateless `CLOSE_GONE` and
+    /// both maps end empty.
+    #[tokio::test]
+    async fn req_arch_006_cdp_close_answer_lost_in_drop_recovers_after_resume() {
+        let cdp = close_after_echo_listener().await;
+        let (b_io, a_io, relay) = close_dropping_relay(true, false);
+        let broker = spawn_broker_v2(b_io);
+        let core = agent_core(cdp).unwrap();
+        let pair = InternalPair {
+            broker_inner: Arc::clone(&broker.inner),
+            agent_inner: Arc::clone(&core.inner),
+            broker,
+            core,
+        };
+        pair.core.attach(a_io).await;
+        let mut io = pair.broker.open_stream().await.unwrap();
+        io.write_all(b"bye").await.unwrap();
+        let mut buf = [0u8; 3];
+        io.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"bye");
+        wait_unacked_empty(&pair.broker_inner, &pair.agent_inner).await;
+        // The CDP side hung up after the echo: the agent closes, the
+        // broker answers and removes its slot, and the relay
+        // swallows the broker's answer.
+        wait_map_len(&pair.broker_inner, 0, "the broker to answer its close").await;
+        assert_eq!(
+            streams_len(&pair.agent_inner),
+            1,
+            "the agent slot must be stranded before the resume"
+        );
+        drop(io);
+        for task in relay {
+            task.abort();
+        }
+        pair.broker.detach_transport();
+        pair.core.detach_transport();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (b2, a2) = tokio::io::duplex(256 * 1024);
+        pair.broker.attach(b2).await;
+        pair.core.attach(a2).await;
+        wait_both_maps_empty(&pair, "a CDP close whose answer was lost").await;
         pair.broker.shutdown();
         pair.core.shutdown();
     }

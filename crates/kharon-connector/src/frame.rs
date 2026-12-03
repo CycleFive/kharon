@@ -3,8 +3,8 @@
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{
-    CLOSE_DIAL_FAILED, CLOSE_NORMAL, CLOSE_REPLAY_OVERFLOW, CLOSE_RESET, FRAME_ACK, FRAME_CLOSE,
-    FRAME_DATA, FRAME_OPEN, FRAME_PING, FRAME_PONG, IDLE_TIMEOUT, MAX_PAYLOAD,
+    CLOSE_DIAL_FAILED, CLOSE_GONE, CLOSE_NORMAL, CLOSE_REPLAY_OVERFLOW, CLOSE_RESET, FRAME_ACK,
+    FRAME_CLOSE, FRAME_DATA, FRAME_OPEN, FRAME_PING, FRAME_PONG, IDLE_TIMEOUT, MAX_PAYLOAD,
 };
 
 /// Header size of a v2 DATA frame: the v1 9 bytes plus the `u64be`
@@ -142,7 +142,7 @@ fn is_reason(r: u8) -> bool {
 }
 
 fn is_reason_v2(r: u8) -> bool {
-    is_reason(r) || r == CLOSE_REPLAY_OVERFLOW
+    is_reason(r) || r == CLOSE_REPLAY_OVERFLOW || r == CLOSE_GONE
 }
 
 /// Parse one v2 frame. `offset` is the extra header field, present only
@@ -360,6 +360,15 @@ mod tests {
             Frame::Close {
                 id: 1,
                 reason: CLOSE_REPLAY_OVERFLOW
+            }
+        );
+        // CLOSE_GONE (R7) likewise: v2 only, never a v1 reason.
+        assert!(parse_frame(FRAME_CLOSE, 1, vec![CLOSE_GONE]).is_err());
+        assert_eq!(
+            parse_frame_v2(FRAME_CLOSE, 1, None, vec![CLOSE_GONE]).unwrap(),
+            Frame::Close {
+                id: 1,
+                reason: CLOSE_GONE
             }
         );
     }

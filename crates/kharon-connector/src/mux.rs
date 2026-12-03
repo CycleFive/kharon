@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -158,6 +158,11 @@ struct StreamState {
     recv_since_ack: u64,
     /// This side has ended the stream (a CLOSE is sent or queued).
     local_closed: bool,
+    /// A CLOSE this side owes the peer, held until the stream's
+    /// retained frames have been replayed on the next attach: a CLOSE
+    /// that went out first would make the peer drop the slot, and the
+    /// replayed tail behind it would be reset and lost.
+    pending_close: Option<u8>,
 }
 
 struct Slot {
@@ -193,8 +198,20 @@ impl AgentCore {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        self.inner.attach_transport(stream);
+        let _ = self.inner.attach_transport(stream);
         self.inner.replay_on_attach().await;
+    }
+
+    /// Like [`Self::attach`], but a dead core refuses the attach and
+    /// hands the transport back unused instead of spawning tasks on a
+    /// shut-down core.
+    pub async fn try_attach<S>(&self, stream: S) -> Result<(), S>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        self.inner.attach_transport(stream)?;
+        self.inner.replay_on_attach().await;
+        Ok(())
     }
 
     /// End the core: every stream fails, loopback connections drop.
@@ -295,9 +312,26 @@ impl BrokerSession {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        let epoch = self.inner.attach_transport(stream);
+        let epoch = self.inner.attach_transport(stream).unwrap_or_else(|_| {
+            // A dead core refused the attach; no epoch was minted.
+            self.inner.epoch.load(Ordering::SeqCst)
+        });
         self.inner.replay_on_attach().await;
         epoch
+    }
+
+    /// Like [`Self::attach`], but a dead core refuses the attach and
+    /// hands the transport back unused (the caller may still serve a
+    /// fresh session on it) instead of spawning tasks on a shut-down
+    /// core. On success, resolves to the new epoch once the replay
+    /// state has been flushed.
+    pub async fn try_attach<S>(&self, stream: S) -> Result<u64, S>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let epoch = self.inner.attach_transport(stream)?;
+        self.inner.replay_on_attach().await;
+        Ok(epoch)
     }
 
     /// Detach the current transport without ending the core (v2). The
@@ -468,13 +502,31 @@ struct Inner {
     /// Reader/writer/ping of the current attach only. Aborted on
     /// detach; the stream tasks in `tasks` are not.
     transport_tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// Streams this side closed while no transport was attached; the
-    /// CLOSE frames go out on the next attach, before any replay.
+    /// Streams this side closed outright (slot removed) while no
+    /// transport was attached; the CLOSE frames go out on the next
+    /// attach, after the replayed data (a retained stream's own CLOSE
+    /// rides in its [`StreamState::pending_close`] instead, behind its
+    /// own replay).
     detached_closes: Mutex<Vec<(u32, u8)>>,
     role_cdp: Option<CdpTarget>,
-    /// The `Arc` this `Inner` lives in, stashed at creation so tasks
-    /// spawned from `&self` (the transport drive task) can own a handle.
-    arc: Mutex<Option<Arc<Inner>>>,
+    /// A replay is being queued onto a freshly attached transport.
+    /// While set, `send_data` retains new frames but does not hand
+    /// them to the transport: a live frame must never overtake the
+    /// older retained frames the replay is flushing, or the peer sees
+    /// a gap and fails the transport.
+    replaying: AtomicBool,
+    /// Generation counter bumped when a `send_data` waiter should
+    /// re-check its stream: ACK credit arrived, the replay finished,
+    /// the transport detached, or the core died. A `watch` (not a
+    /// bare `Notify`) so a bump that lands between a waiter's check
+    /// and its wait is not lost: the waiter compares generations.
+    credit_tx: watch::Sender<u64>,
+    credit_rx: watch::Receiver<u64>,
+    /// A weak handle on the `Arc` this `Inner` lives in, stashed at
+    /// creation so tasks spawned from `&self` (the transport drive
+    /// task) can own a handle. Weak on purpose: a strong self-reference
+    /// would cycle forever and leak every session's `Inner`.
+    arc: Mutex<Option<Weak<Inner>>>,
 }
 
 impl Inner {
@@ -508,6 +560,33 @@ impl Inner {
         *self.up.borrow()
     }
 
+    /// Wake every `send_data` waiter to re-check its stream.
+    fn bump_credit(&self) {
+        self.credit_tx.send_modify(|g| *g += 1);
+    }
+
+    /// The current credit generation, captured *before* a waiter's
+    /// condition check so a bump during the check is not lost.
+    fn credit_gen(&self) -> u64 {
+        *self.credit_rx.borrow()
+    }
+
+    /// Wait until the credit generation moves past `seen`.
+    async fn wait_credit_change(&self, seen: u64) {
+        let mut rx = self.credit_rx.clone();
+        // `borrow_and_update`, not `borrow`: the stored receiver
+        // never marks values seen, so a clone's `changed()` would
+        // resolve at once for any *past* bump and the caller's wait
+        // loop would spin without ever yielding — starving the very
+        // reader task that delivers the ACKs it waits for. Marking
+        // the current generation seen first makes `changed()` wait
+        // for the next bump only.
+        if *rx.borrow_and_update() != seen {
+            return;
+        }
+        let _ = rx.changed().await;
+    }
+
     async fn changed(&self) {
         let mut dead = self.dead.clone();
         let mut up = self.up.clone();
@@ -528,6 +607,7 @@ impl Inner {
         let _ = self.dead_tx.send(true);
         let _ = self.up_tx.send(false);
         self.out.detach();
+        self.bump_credit();
         let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
         for (_, slot) in streams.drain() {
             if let Some(ack) = slot.ack {
@@ -560,10 +640,22 @@ impl Inner {
 
     /// Attach a transport: fresh outbox, ping and drive tasks. Any
     /// previous transport is detached first. Returns the new epoch.
-    fn attach_transport<S>(&self, stream: S) -> u64
+    /// A dead core refuses: the transport is handed back unused, so a
+    /// resume granted an instant before teardown cannot land on a
+    /// shut-down core.
+    fn attach_transport<S>(&self, stream: S) -> Result<u64, S>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        if self.dead_flag.load(Ordering::Acquire) {
+            return Err(stream);
+        }
+        // Gate live sends before the new outbox exists: until
+        // `replay_on_attach` has queued the retained suffix, pumps
+        // retain but do not transmit (see `replaying`).
+        if self.version == WIRE_VERSION_V2 {
+            self.replaying.store(true, Ordering::SeqCst);
+        }
         self.detach_transport();
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let (out_tx, out_rx) = mpsc::channel(OUTBOX_QUEUE);
@@ -596,7 +688,7 @@ impl Inner {
             tt.push(drive);
         }
         let _ = self.up_tx.send(true);
-        epoch
+        Ok(epoch)
     }
 
     /// Detach the current transport: outbox closed, transport tasks
@@ -605,6 +697,10 @@ impl Inner {
     fn detach_transport(&self) {
         self.out.detach();
         let _ = self.up_tx.send(false);
+        // A sender waiting for ACK credit re-checks now: parked, its
+        // frame is retained (or the stream overflow-closes), not held
+        // against a transport that is gone.
+        self.bump_credit();
         for task in self
             .transport_tasks
             .lock()
@@ -628,24 +724,21 @@ impl Inner {
         }
     }
 
-    /// After an attach: queued CLOSEs first, then per-stream ACKs of
-    /// what this side holds, then the unacknowledged suffix of every
-    /// stream, oldest frame first (REQ-ARCH-006).
+    /// End a replay: live sends may use the transport again, and
+    /// credit waiters re-check.
+    fn finish_replay(&self) {
+        self.replaying.store(false, Ordering::SeqCst);
+        self.bump_credit();
+    }
+
+    /// After an attach: per-stream ACKs of what this side holds, then
+    /// the unacknowledged suffix of every stream, oldest frame first,
+    /// then the CLOSEs — each stream's CLOSE behind its own replayed
+    /// data (REQ-ARCH-006). Live sends stay gated (`replaying`) until
+    /// all of it is queued, so no new frame overtakes the replay.
     async fn replay_on_attach(&self) {
         if self.version != WIRE_VERSION_V2 {
             return;
-        }
-        let closes = {
-            let mut q = self
-                .detached_closes
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            std::mem::take(&mut *q)
-        };
-        for (id, reason) in closes {
-            if self.out.send(Frame::Close { id, reason }).await.is_err() {
-                return;
-            }
         }
         // Snapshot under the lock; send without it (a full outbox must
         // not block the stream map).
@@ -672,53 +765,139 @@ impl Inner {
         };
         for frame in acks.into_iter().chain(replays) {
             if self.out.send(frame).await.is_err() {
+                self.finish_replay();
                 return;
             }
         }
+        // CLOSEs last, per stream behind its replay. Loop: a stream
+        // can end (and owe a CLOSE) while the replay is flushing.
+        loop {
+            let closes: Vec<Frame> = {
+                let mut frames: Vec<Frame> = Vec::new();
+                {
+                    let mut q = self
+                        .detached_closes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    for (id, reason) in std::mem::take(&mut *q) {
+                        frames.push(Frame::Close { id, reason });
+                    }
+                }
+                let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
+                for (id, slot) in streams.iter_mut() {
+                    if let Some(reason) = slot.state.pending_close.take() {
+                        frames.push(Frame::Close { id: *id, reason });
+                    }
+                }
+                frames
+            };
+            if closes.is_empty() {
+                break;
+            }
+            for (i, frame) in closes.iter().enumerate() {
+                if self.out.send(frame.clone()).await.is_err() {
+                    // The transport died mid-flush: requeue what did
+                    // not go out for the next attach.
+                    let mut q = self
+                        .detached_closes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    for frame in &closes[i..] {
+                        if let Frame::Close { id, reason } = frame {
+                            q.push((*id, *reason));
+                        }
+                    }
+                    drop(q);
+                    self.finish_replay();
+                    return;
+                }
+            }
+        }
+        self.finish_replay();
     }
 
     /// Send one chunk of stream bytes from the pump. v1: straight to
-    /// the outbox. v2: retain first (offset assigned, cap enforced),
-    /// then hand to the transport if one is attached; a detached
-    /// transport means the frame waits in the replay buffer.
+    /// the outbox. v2: retain first (offset assigned), then hand to
+    /// the transport if one is attached; a detached transport means
+    /// the frame waits in the replay buffer.
+    ///
+    /// The replay cap is a *parked* bound. While a transport is
+    /// attached the sender waits for ACK credit instead of closing:
+    /// the outbox, kernel/TLS buffers and one-ACK-per-64-KiB latency
+    /// legitimately hold more than the cap in flight on a healthy
+    /// stream, and v1 had no such limit. Overflow-close applies only
+    /// while parked — including when a credit wait ends in a detach.
     async fn send_data(&self, id: u32, payload: Vec<u8>) -> Result<(), ()> {
         if self.version == WIRE_VERSION {
             return self.out.send(Frame::Data { id, payload }).await;
         }
         enum Outcome {
             Retained(u64),
+            WaitCredit,
             Gone,
             Overflow,
         }
-        let outcome = {
-            let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
-            match streams.get_mut(&id) {
-                None => Outcome::Gone,
-                Some(slot) if slot.state.local_closed => Outcome::Gone,
-                Some(slot) if slot.state.unacked_bytes + payload.len() > REPLAY_BUFFER_BYTES => {
-                    Outcome::Overflow
+        let offset = loop {
+            let seen = self.credit_gen();
+            let outcome = {
+                let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
+                match streams.get_mut(&id) {
+                    None => Outcome::Gone,
+                    Some(slot) if slot.state.local_closed => Outcome::Gone,
+                    Some(slot)
+                        if slot.state.unacked_bytes + payload.len() > REPLAY_BUFFER_BYTES =>
+                    {
+                        if self.out.is_attached() {
+                            Outcome::WaitCredit
+                        } else {
+                            Outcome::Overflow
+                        }
+                    }
+                    Some(slot) => {
+                        let offset = slot.state.send_next;
+                        slot.state.send_next += payload.len() as u64;
+                        slot.state.unacked_bytes += payload.len();
+                        slot.state.unacked.push_back(Retained {
+                            offset,
+                            payload: Zeroizing::new(payload.clone()),
+                        });
+                        Outcome::Retained(offset)
+                    }
                 }
-                Some(slot) => {
-                    let offset = slot.state.send_next;
-                    slot.state.send_next += payload.len() as u64;
-                    slot.state.unacked_bytes += payload.len();
-                    slot.state.unacked.push_back(Retained {
-                        offset,
-                        payload: Zeroizing::new(payload.clone()),
-                    });
-                    Outcome::Retained(offset)
+            };
+            match outcome {
+                Outcome::Gone => return Err(()),
+                Outcome::Overflow => {
+                    // Parked overflow closes this stream only.
+                    self.close_stream(id, CLOSE_REPLAY_OVERFLOW).await;
+                    return Err(());
                 }
+                Outcome::WaitCredit => {
+                    if self.dead_flag.load(Ordering::Acquire) {
+                        return Err(());
+                    }
+                    // Woken by the ACK handler, a detach, the end of
+                    // a replay, or teardown; the loop re-checks.
+                    self.wait_credit_change(seen).await;
+                }
+                Outcome::Retained(offset) => break offset,
             }
         };
-        let offset = match outcome {
-            Outcome::Gone => return Err(()),
-            Outcome::Overflow => {
-                // Overflow closes this stream only, attached or parked.
-                self.close_stream(id, CLOSE_REPLAY_OVERFLOW).await;
+        // While a replay is being queued onto a fresh transport this
+        // frame must not overtake it: wait for the replay to finish.
+        // The frame is retained either way; if it was part of the
+        // replay snapshot the peer drops the second copy by offset,
+        // and if the transport died meanwhile it replays next attach.
+        while self.replaying.load(Ordering::SeqCst) {
+            if self.dead_flag.load(Ordering::Acquire) {
                 return Err(());
             }
-            Outcome::Retained(offset) => offset,
-        };
+            let seen = self.credit_gen();
+            if !self.replaying.load(Ordering::SeqCst) {
+                break;
+            }
+            self.wait_credit_change(seen).await;
+        }
         if self.out.is_attached() {
             // Backpressure like v1 while attached. A detach racing this
             // send fails it; the frame is retained and replays later.
@@ -743,18 +922,36 @@ impl Inner {
             let _ = self.out.send(Frame::Close { id, reason }).await;
             return;
         }
-        {
+        // The CLOSE goes out at once only when nothing of this stream
+        // can still be replayed ahead of it: attached and not mid-
+        // replay. Otherwise it is parked in `pending_close`, behind
+        // the stream's retained frames, for the next attach's replay.
+        let immediate = {
+            let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
+            match streams.get_mut(&id) {
+                Some(slot) => {
+                    if slot.state.local_closed {
+                        return;
+                    }
+                    slot.state.local_closed = true;
+                    if self.out.is_attached() && !self.replaying.load(Ordering::SeqCst) {
+                        true
+                    } else {
+                        slot.state.pending_close = Some(reason);
+                        false
+                    }
+                }
+                None => return,
+            }
+        };
+        if immediate && self.out.send(Frame::Close { id, reason }).await.is_err() {
+            // The transport died under the send: park the CLOSE
+            // behind the replay like a parked close.
             let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(slot) = streams.get_mut(&id) {
-                if slot.state.local_closed {
-                    return;
-                }
-                slot.state.local_closed = true;
-            } else {
-                return;
+                slot.state.pending_close = Some(reason);
             }
         }
-        self.send_close(id, reason).await;
     }
 
     /// Remove a stream outright and notify the peer (dial teardown).
@@ -774,8 +971,30 @@ impl Inner {
         }
     }
 
+    /// Hand an ACK to a spawned task that awaits the outbox for it:
+    /// reliable like a blocking send, but the caller (the transport
+    /// reader or a pump) never stalls on it — see [`Inner::maybe_ack`].
+    fn queue_ack(&self, id: u32, upto: u64) {
+        let out = self.out.clone();
+        tokio::spawn(async move {
+            let _ = out.send(Frame::Ack { id, upto }).await;
+        });
+    }
+
     /// ACK a stream if anything is unacknowledged at the peer: on the
     /// coalescing threshold, or forced when the inbound queue drains.
+    /// The send must not `try_send`: the watermark was already
+    /// advanced, so a silently dropped ACK would strand the peer's
+    /// retained bytes (and its credit waiters) until the next resume.
+    /// It must not block the caller either: the caller is the
+    /// transport reader (or a pump), and a reader stalled on a full
+    /// outbox stops processing the peer's own ACKs — with both
+    /// directions saturated that is a circular wait (the sender waits
+    /// for credit, the credit is behind the blocked reader). So the
+    /// ACK is handed to a spawned task that awaits the outbox: the
+    /// send is still reliable, it just never head-of-line blocks the
+    /// reader. A dead transport fails the send and the watermark is
+    /// re-sent by the next attach's replay.
     fn maybe_ack(&self, id: u32, force: bool) {
         let upto = {
             let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
@@ -791,17 +1010,20 @@ impl Inner {
             slot.state.recv_since_ack = 0;
             slot.state.recv_next
         };
-        let _ = self.out.try_send(Frame::Ack { id, upto });
+        self.queue_ack(id, upto);
     }
 
     /// This `Inner` as an `Arc`, for tasks spawned from `&self`. Every
-    /// `Inner` is created inside an `Arc` by `make_inner`; the pointer
-    /// is stashed there and recovered here.
+    /// `Inner` is created inside an `Arc` by `make_inner` via
+    /// `Arc::new_cyclic`; the weak handle stashed there is upgraded
+    /// here. (A strong self-handle would keep every `Inner` alive
+    /// forever: the cycle has no other owner to break it.)
     fn self_ref(&self) -> Arc<Inner> {
         self.arc
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .as_ref()
+            .and_then(Weak::upgrade)
             .expect("Inner is always Arc-created")
     }
 }
@@ -810,11 +1032,12 @@ fn make_inner_v(role: Role, version: u8) -> Arc<Inner> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let (dead_tx, dead) = watch::channel(false);
     let (up_tx, up) = watch::channel(false);
+    let (credit_tx, credit_rx) = watch::channel(0u64);
     let cdp = match role {
         Role::Agent { cdp } => Some(cdp),
         Role::Broker => None,
     };
-    let inner = Arc::new(Inner {
+    Arc::new_cyclic(|weak| Inner {
         id: NEXT.fetch_add(1, Ordering::Relaxed),
         version,
         out: Outbox::new(),
@@ -830,10 +1053,11 @@ fn make_inner_v(role: Role, version: u8) -> Arc<Inner> {
         transport_tasks: Mutex::new(Vec::new()),
         detached_closes: Mutex::new(Vec::new()),
         role_cdp: cdp,
-        arc: Mutex::new(None),
-    });
-    *inner.arc.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&inner));
-    inner
+        replaying: AtomicBool::new(false),
+        credit_tx,
+        credit_rx,
+        arc: Mutex::new(Some(weak.clone())),
+    })
 }
 
 fn start<S>(stream: S, role: Role, version: u8) -> (Arc<Inner>, JoinHandle<()>)
@@ -841,7 +1065,10 @@ where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let inner = make_inner_v(role, version);
-    inner.attach_transport(stream);
+    // A fresh core cannot be dead, so the attach cannot refuse; and
+    // there is nothing to replay, so the replay gate starts open.
+    let _ = inner.attach_transport(stream);
+    inner.finish_replay();
     // The v1 lifecycle awaits/aborts this handle. The drive task is the
     // last transport task pushed by `attach_transport`.
     let drive = {
@@ -931,22 +1158,26 @@ async fn handle_frame(inner: &Arc<Inner>, frame: Frame) -> Result<(), FrameError
             payload,
         } => deliver_v2(inner, id, offset, payload).await,
         Frame::Ack { id, upto } => {
-            let mut streams = inner.streams.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(slot) = streams.get_mut(&id) else {
-                return Ok(());
-            };
-            if upto > slot.state.send_next {
-                return Err(FrameError::Protocol);
-            }
-            while let Some(front) = slot.state.unacked.front() {
-                let end = front.offset + front.payload.len() as u64;
-                if end > upto {
-                    break;
+            {
+                let mut streams = inner.streams.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(slot) = streams.get_mut(&id) else {
+                    return Ok(());
+                };
+                if upto > slot.state.send_next {
+                    return Err(FrameError::Protocol);
                 }
-                let done = slot.state.unacked.pop_front().expect("front checked");
-                slot.state.unacked_bytes -= done.payload.len();
-                // `done` drops here: its Zeroizing payload wipes.
+                while let Some(front) = slot.state.unacked.front() {
+                    let end = front.offset + front.payload.len() as u64;
+                    if end > upto {
+                        break;
+                    }
+                    let done = slot.state.unacked.pop_front().expect("front checked");
+                    slot.state.unacked_bytes -= done.payload.len();
+                    // `done` drops here: its Zeroizing payload wipes.
+                }
             }
+            // Freed replay space is credit for a waiting sender.
+            inner.bump_credit();
             Ok(())
         }
         Frame::Close { id, reason } => {
@@ -995,30 +1226,47 @@ async fn deliver_v2(
     offset: u64,
     payload: Vec<u8>,
 ) -> Result<(), FrameError> {
-    let tx = {
+    enum Act {
+        /// At or below the watermark: a replay duplicate, re-ACK it.
+        Duplicate(u64),
+        Deliver(mpsc::Sender<Vec<u8>>),
+        Reset,
+    }
+    let act = {
         let streams = inner.streams.lock().unwrap_or_else(|p| p.into_inner());
         match streams.get(&id) {
             Some(slot) => {
-                let end = offset + payload.len() as u64;
-                if end <= slot.state.recv_next {
-                    let upto = slot.state.recv_next;
-                    drop(streams);
-                    let _ = inner.out.try_send(Frame::Ack { id, upto });
-                    return Ok(());
-                }
-                if offset != slot.state.recv_next {
+                // Checked: a wrapping offset must fail the transport,
+                // not wrap in release or panic in debug.
+                let Some(end) = offset.checked_add(payload.len() as u64) else {
                     return Err(FrameError::Protocol);
+                };
+                if end <= slot.state.recv_next {
+                    Act::Duplicate(slot.state.recv_next)
+                } else if offset != slot.state.recv_next {
+                    return Err(FrameError::Protocol);
+                } else {
+                    Act::Deliver(slot.inbound.clone())
                 }
-                slot.inbound.clone()
             }
-            None => {
-                drop(streams);
-                let _ = inner.out.try_send(Frame::Close {
-                    id,
-                    reason: CLOSE_RESET,
-                });
-                return Ok(());
-            }
+            None => Act::Reset,
+        }
+    };
+    let tx = match act {
+        Act::Duplicate(upto) => {
+            // Queued send, like `maybe_ack`: this re-ACK is the
+            // peer's only way to free the retained copy, and it must
+            // not head-of-line block the reader either.
+            inner.queue_ack(id, upto);
+            return Ok(());
+        }
+        Act::Deliver(tx) => tx,
+        Act::Reset => {
+            let _ = inner.out.try_send(Frame::Close {
+                id,
+                reason: CLOSE_RESET,
+            });
+            return Ok(());
         }
     };
     let len = payload.len() as u64;

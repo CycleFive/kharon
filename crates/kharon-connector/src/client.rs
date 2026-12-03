@@ -303,6 +303,17 @@ pub async fn run_agent_v2(
         (Some(_), Some(token)) => Some(token.as_slice().to_vec()),
         _ => None,
     };
+    if resume.is_some() {
+        // Cancel the grace timer before the token is presented: the
+        // dial's legs can take tens of seconds, and a timer firing
+        // mid-dial would shut the core down under a hello that then
+        // answers `resumed=true` — this side would build a fresh core
+        // under the broker's resumed one, and the two cores' stream
+        // ids would collide. The window is already enforced at dial
+        // time by the lazy check above; if this dial fails, the next
+        // one re-checks it (and discards) before presenting anything.
+        state.cancel_park_timer();
+    }
     let session = match dial(params, &mut Vec::new(), &AuthMode::V2 { resume }).await {
         Ok(session) => session,
         Err(FinishError::Downgrade) => {
@@ -327,6 +338,21 @@ pub async fn run_agent_v2(
         ..
     } = session;
     state.token = session_token;
+    if resumed && state.core.as_ref().is_some_and(|core| core.is_dead()) {
+        // The broker resumed a session whose local core is dead
+        // anyway (a shutdown that raced the dial from outside the
+        // park timer — the timer itself is cancelled before the dial
+        // above). Attaching a fresh core here, as the ordinary
+        // `!keep` path below would, collides this side's fresh
+        // stream ids with the broker's resumed core. Drop the
+        // transport instead (returning drops the stream) and let the
+        // caller's redial start over: `discard_core` also drops the
+        // token this hello just issued for the broker's core, so the
+        // redial presents no token and the new session is not resumed
+        // on either side.
+        state.discard_core();
+        return Err(ClientError::Disconnected);
+    }
     let keep = resumed && state.core.as_ref().is_some_and(|core| !core.is_dead());
     if !keep {
         // Core only — NOT `discard_core`: the token above was just
@@ -771,6 +797,203 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A loopback echo server for the resume tests below.
+    async fn echo_server() -> SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// A minimal v2 broker for the park-timer race test: real TLS,
+    /// the real hello codecs, a fixed issued token, one reusable
+    /// session core — and a deliberate pause between reading the
+    /// hello and answering it, so a dial is observably in flight for
+    /// a window the test controls.
+    async fn slow_hello_broker(
+        hello_delay: Duration,
+    ) -> (
+        SocketAddr,
+        [u8; 32],
+        Arc<std::sync::Mutex<Vec<crate::BrokerSession>>>,
+        Arc<std::sync::Mutex<Vec<bool>>>,
+    ) {
+        use crate::{
+            AUTH_OK, SESSION_TOKEN_BYTES, read_client_hello_any, server_config_from_pem,
+            spawn_broker_v2, write_server_hello_v2,
+        };
+        let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let pin = crate::pin_of_der(certified.cert.der());
+        let config = server_config_from_pem(
+            certified.cert.pem().as_bytes(),
+            certified.key_pair.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sessions: Arc<std::sync::Mutex<Vec<crate::BrokerSession>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resumed_flags = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        tokio::spawn({
+            let sessions = Arc::clone(&sessions);
+            let resumed_flags = Arc::clone(&resumed_flags);
+            async move {
+                loop {
+                    let Ok((tcp, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let acceptor = acceptor.clone();
+                    let sessions = Arc::clone(&sessions);
+                    let resumed_flags = Arc::clone(&resumed_flags);
+                    tokio::spawn(async move {
+                        let Ok(mut tls) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        let Ok(hello) = read_client_hello_any(&mut tls).await else {
+                            return;
+                        };
+                        // The dial is in flight for this long: a
+                        // park timer expiring inside the window is
+                        // the race under test.
+                        tokio::time::sleep(hello_delay).await;
+                        let issued = [7u8; SESSION_TOKEN_BYTES];
+                        let resumed = hello.resume() == Some(&issued[..])
+                            && !sessions.lock().unwrap().is_empty();
+                        resumed_flags.lock().unwrap().push(resumed);
+                        if write_server_hello_v2(&mut tls, AUTH_OK, Some(&issued), resumed)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        if resumed {
+                            let session = sessions.lock().unwrap()[0].clone();
+                            session.attach(tls).await;
+                            session.closed().await;
+                        } else {
+                            let session = spawn_broker_v2(tls);
+                            sessions.lock().unwrap().push(session.clone());
+                            session.closed().await;
+                        }
+                    });
+                }
+            }
+        });
+        (addr, pin, sessions, resumed_flags)
+    }
+
+    async fn wait_for_client_test(what: &str, mut f: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !f() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// REQ-ARCH-006 (Duet review, PR #432): the park/grace timer must
+    /// not fire while a resume dial is in flight. If it did, the
+    /// broker's `resumed=true` would land on an agent whose core the
+    /// timer just shut down, and `run_agent_v2` would build a fresh
+    /// core under the broker's resumed one — the two cores allocate
+    /// the same stream ids and collide. The timer is cancelled
+    /// before the token is presented; the lazy check at dial time is
+    /// what enforces the window.
+    #[tokio::test]
+    async fn park_timer_cannot_fire_mid_resume_dial_and_kill_the_core() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let cdp = echo_server().await;
+        let (broker, pin, sessions, resumed_flags) =
+            slow_hello_broker(Duration::from_millis(1500)).await;
+        let params = AgentParams {
+            transport: Transport::Tls { broker, host: None },
+            server_name: "127.0.0.1".into(),
+            pin,
+            agent_id: "assistant".into(),
+            token: Zeroizing::new("test-token".to_owned()),
+            cdp,
+            devtools: None,
+            proxy: None,
+            proxy_creds: None,
+            outer_roots: None,
+        };
+        // A normal v2 session, then a transport drop: the core parks.
+        let first = tokio::spawn({
+            let params = params.clone();
+            async move {
+                let mut state = AgentV2State::default();
+                let r = run_agent_v2(&params, &mut state, &mut || {}).await;
+                (state, r)
+            }
+        });
+        wait_for_client_test("broker session up", || {
+            sessions
+                .lock()
+                .unwrap()
+                .first()
+                .is_some_and(|s| s.transport_up())
+        })
+        .await;
+        let session = sessions.lock().unwrap()[0].clone();
+        let mut io = session.open_stream().await.unwrap();
+        io.write_all(b"one").await.unwrap();
+        let mut buf = [0u8; 3];
+        io.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"one");
+        session.detach_transport();
+        let (mut state, _) = tokio::time::timeout(Duration::from_secs(15), first)
+            .await
+            .expect("the agent noticed the drop")
+            .unwrap();
+        assert!(state.has_parked_core(), "the drop parked the agent core");
+        let core = state.core.clone().expect("the parked core");
+
+        // Shorten the grace timer drastically (the park started the
+        // real 30 s one; `start_park_timer` replaces it). It expires
+        // 250 ms into the redial, whose hello the broker holds for
+        // 1.5 s — squarely mid-dial.
+        state.start_park_timer(Duration::from_millis(250));
+        let second = tokio::spawn(async move {
+            let r = run_agent_v2(&params, &mut state, &mut || {}).await;
+            (state, r)
+        });
+        wait_for_client_test("the resume landed", || {
+            resumed_flags.lock().unwrap().contains(&true) && core.transport_up()
+        })
+        .await;
+        assert!(
+            !core.is_dead(),
+            "the park timer shut the resumed core down mid-dial"
+        );
+        // The pre-drop stream still works, on the same pair of cores.
+        io.write_all(b"two").await.unwrap();
+        io.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"two");
+
+        session.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(15), second).await;
+    }
 
     #[test]
     fn connect_name_brackets_an_ipv6_literal_only() {

@@ -50,7 +50,27 @@ behaviour in REQ-ARCH-006 as written.
    The storage half of the posture is structural: retained payloads
    are `Zeroizing<Vec<u8>>`, wiped on ack, overflow, expiry and
    eviction (every drop path out of the per-stream buffer), which is
-   the property the heap scan verifies.
+   the property the heap scan verifies. As amended again in the
+   second PR #432 review round, the ACK phase no longer relies on
+   the scrubbed teardown scan (which cannot tell zeroize from
+   free): it scans live, after the ACK and before any shutdown,
+   with no scrub, and asserts the count drops by at least the
+   retained copy in an A/B comparison in the same live process —
+   post-ACK (after filler churn has made both pumps' transit
+   buffers common to both scans) against a re-parked scan with the
+   canary retained again. The overflow phase stays teardown-based,
+   as its claim is that no copy survives the close.
+
+5. **Known limit: `detached_closes` survives one drop, not two**
+   (Duet, PR #432 review round 2). CLOSEs for slots already removed
+   outright (e.g. a dial teardown while detached) are drained onto
+   the next attach and requeued only when the outbox send itself
+   errors. A CLOSE that was queued onto a transport which then dies
+   before the peer reads it is lost — unlike a retained stream's
+   own CLOSE, which rides in `pending_close` and is re-sent on
+   every attach while the slot lives. Keeping removed-slot ids
+   indefinitely to close this gap was not judged worth the state;
+   the peer's slot is reaped at session end in the worst case.
 
 ## Stall bound wording
 

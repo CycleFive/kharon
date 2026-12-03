@@ -157,8 +157,8 @@ pub use devtools::{
 };
 pub use frame::{Frame, encode_frame, encode_frame_v2};
 pub use mux::{
-    AgentCore, BrokerSession, MuxIo, OpenError, agent_core, agent_core_discovering, serve_agent,
-    spawn_broker, spawn_broker_v2,
+    AgentCore, BrokerSession, MuxIo, OpenError, StateChange, agent_core, agent_core_discovering,
+    serve_agent, spawn_broker, spawn_broker_v2,
 };
 pub use proxy::{connect_http_proxy, proxy_creds_line};
 pub use tls::{

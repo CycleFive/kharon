@@ -607,6 +607,59 @@ async fn req_arch_006_stream_closed_while_parked_delivers_its_tail_then_eof() {
 }
 
 #[tokio::test]
+async fn req_arch_006_cdp_close_while_parked_delivers_its_tail_then_eof() {
+    // Agent-side mirror of the parked-tail test above (Nyx review
+    // R2, PR #432): the CDP server writes its tail and then closes
+    // while the transport is parked. The agent's `dial` must not
+    // remove the slot on the copy's end — that drops the retained,
+    // unacknowledged tail and the resume would deliver a clean EOF
+    // with the tail silently truncated. The pump's `end_stream`
+    // owns the close: the tail replays first, the CLOSE behind it.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp = listener.local_addr().unwrap();
+    let go = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn({
+        let go = Arc::clone(&go);
+        async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let go = Arc::clone(&go);
+                tokio::spawn(async move {
+                    // Hold the connection open until the test has
+                    // parked the transport, then write the tail and
+                    // close (a Chromium side that finishes and hangs
+                    // up mid-park).
+                    go.notified().await;
+                    let _ = sock.write_all(b"tail-from-chromium").await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        }
+    });
+    let pair = attached_pair(cdp).await;
+    let mut io = pair.broker.open_stream().await.unwrap();
+    pair.drop_transport().await;
+    // `notify_one`, not `notify_waiters`: it stores a permit when
+    // the server task has not reached its wait yet.
+    go.notify_one();
+    // Let the agent's copy/pump move the tail into the retained
+    // buffer and record the close while parked.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    pair.reattach().await;
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), io.read_to_end(&mut got))
+        .await
+        .expect("read_to_end timed out")
+        .expect("the stream must end with EOF, not an error");
+    assert_eq!(
+        got, b"tail-from-chromium",
+        "all 18 tail bytes must arrive after the resume, then EOF"
+    );
+}
+
+#[tokio::test]
 async fn req_arch_006_dead_core_refuses_an_attach() {
     let cdp = echo_server().await;
     let pair = attached_pair(cdp).await;

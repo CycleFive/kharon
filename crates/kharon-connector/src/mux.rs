@@ -240,8 +240,15 @@ struct StreamState {
     /// that went out first would make the peer drop the slot, and the
     /// replayed tail behind it would be reset and lost. Recorded even
     /// when the CLOSE also goes out immediately, so a send that lands
-    /// on a stale pre-attach channel is still replayed; the replay
-    /// takes it, so it is re-sent at most once per attach.
+    /// on a stale pre-attach channel is still replayed. The replay
+    /// does NOT take it: while the slot is `local_closed`, every
+    /// attach's replay re-sends the CLOSE behind the stream's data —
+    /// a CLOSE queued onto a transport that dies before the peer
+    /// reads it is owed again on the next attach, exactly like the
+    /// retained data (Duet review, PR #432). The slot's removal (the
+    /// peer's own CLOSE, or teardown) is what ends the obligation;
+    /// duplicates are harmless, as the peer ignores an unknown id
+    /// and ids are never reused.
     pending_close: Option<u8>,
 }
 
@@ -250,6 +257,32 @@ struct Slot {
     /// Broker only: waiting for the agent's OPEN ack or CLOSE.
     ack: Option<oneshot::Sender<Result<(), u8>>>,
     state: StreamState,
+}
+
+/// A subscription to a core's transport/death state, taken *before*
+/// the caller checks that state (REQ-ARCH-006, Nyx review on
+/// PR #432). The receivers are marked as having seen the current
+/// values at subscription time, so [`Self::changed`] waits for the
+/// NEXT change only — it neither resolves at once for a change that
+/// predates the subscription (the busy-spin a bare clone of the
+/// stored receivers produces: they never mark values seen) nor loses
+/// a change that lands between the caller's check and its wait (the
+/// lost wakeup a subscription taken at wait time would produce).
+pub struct StateChange {
+    dead: watch::Receiver<bool>,
+    up: watch::Receiver<bool>,
+}
+
+impl StateChange {
+    /// Resolves when the transport state changes (attach, detach)
+    /// or the core dies, at any point after this subscription was
+    /// taken.
+    pub async fn changed(&mut self) {
+        tokio::select! {
+            _ = self.dead.changed() => {}
+            _ = self.up.changed() => {}
+        }
+    }
 }
 
 /// A v2 agent session core, held across redials by the agent binary.
@@ -305,8 +338,16 @@ impl AgentCore {
         self.inner.detach_transport();
     }
 
-    /// Resolves when the transport state changes (attach, detach) or
-    /// the core dies.
+    /// Take a state subscription BEFORE checking the core's state;
+    /// see [`StateChange`]. Loop callers must use this (not
+    /// [`Self::changed`]) so a detach landing between their check
+    /// and their wait is not lost.
+    pub fn subscribe_changed(&self) -> StateChange {
+        self.inner.subscribe()
+    }
+
+    /// Resolves at the next transport-state change (attach, detach)
+    /// or death after this call.
     pub async fn changed(&self) {
         self.inner.changed().await;
     }
@@ -314,10 +355,11 @@ impl AgentCore {
     /// Resolves when the current transport detaches or the core dies.
     pub async fn detached_or_dead(&self) {
         loop {
+            let mut sub = self.inner.subscribe();
             if self.is_dead() || !self.transport_up() {
                 return;
             }
-            self.changed().await;
+            sub.changed().await;
         }
     }
 }
@@ -420,8 +462,16 @@ impl BrokerSession {
         self.inner.detach_transport();
     }
 
-    /// Resolves when the transport state changes (attach, detach) or
-    /// the session dies.
+    /// Take a state subscription BEFORE checking the session's
+    /// state; see [`StateChange`]. Loop callers must use this (not
+    /// [`Self::changed`]) so a detach landing between their check
+    /// and their wait is not lost.
+    pub fn subscribe_changed(&self) -> StateChange {
+        self.inner.subscribe()
+    }
+
+    /// Resolves at the next transport-state change (attach, detach)
+    /// or death after this call.
     pub async fn changed(&self) {
         self.inner.changed().await;
     }
@@ -661,13 +711,19 @@ impl Inner {
         let _ = rx.changed().await;
     }
 
-    async fn changed(&self) {
+    /// A subscription to the transport/death state, marked as
+    /// having seen the current values NOW: see [`StateChange`] for
+    /// why both halves of that sentence matter.
+    fn subscribe(&self) -> StateChange {
         let mut dead = self.dead.clone();
         let mut up = self.up.clone();
-        tokio::select! {
-            _ = dead.changed() => {}
-            _ = up.changed() => {}
-        }
+        let _ = dead.borrow_and_update();
+        let _ = up.borrow_and_update();
+        StateChange { dead, up }
+    }
+
+    async fn changed(&self) {
+        self.subscribe().changed().await;
     }
 
     fn fail_all(&self) {
@@ -843,39 +899,84 @@ impl Inner {
         }
         // CLOSEs last, per stream behind its replay. Loop: a stream
         // can end (and owe a CLOSE) while the replay is flushing.
+        //
+        // A slot's `pending_close` is NOT taken (Duet review,
+        // PR #432): it is owed on every attach while the slot is
+        // locally closed, so a CLOSE queued onto a transport that
+        // dies before the peer reads it is re-sent on the next
+        // attach, behind the data again — the retained data survives
+        // any number of drops, and the CLOSE now does too. The
+        // per-attach `sent` set is what keeps this loop terminating:
+        // each slot's CLOSE goes out at most once per attach, and a
+        // CLOSE recorded mid-flush (not yet in `sent`) is picked up
+        // by the next pass.
+        let mut sent: std::collections::HashSet<u32> = std::collections::HashSet::new();
         loop {
-            let closes: Vec<Frame> = {
-                let mut frames: Vec<Frame> = Vec::new();
+            // `detached` marks the frames sourced from
+            // `detached_closes` (taken, so a failed send must requeue
+            // them); slot closes stay in their slots and need none.
+            let closes: Vec<(Frame, bool)> = {
+                let mut frames: Vec<(Frame, bool)> = Vec::new();
                 {
                     let mut q = self
                         .detached_closes
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
                     for (id, reason) in std::mem::take(&mut *q) {
-                        frames.push(Frame::Close { id, reason });
+                        frames.push((Frame::Close { id, reason }, true));
                     }
                 }
-                let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
-                for (id, slot) in streams.iter_mut() {
-                    if let Some(reason) = slot.state.pending_close.take() {
-                        frames.push(Frame::Close { id: *id, reason });
+                let streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
+                for (id, slot) in streams.iter() {
+                    if let Some(reason) = slot.state.pending_close
+                        && sent.insert(*id)
+                    {
+                        frames.push((Frame::Close { id: *id, reason }, false));
                     }
                 }
                 frames
             };
             if closes.is_empty() {
-                break;
+                // Final pass — and the R3 fix (Nyx review, PR #432):
+                // the replay gate is cleared while STILL holding the
+                // streams lock, after one last check under that same
+                // lock. An `end_stream` therefore cannot land in a
+                // gap between "no closes owed" and "gate open": it
+                // either records its CLOSE before this check (and the
+                // loop sends it) or it blocks on the lock until the
+                // gate is open (and then takes the live sender and
+                // sends at once). Lock order streams → outbox, the
+                // same order `end_stream` itself uses.
+                let streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
+                let owes = {
+                    let q = self
+                        .detached_closes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    !q.is_empty()
+                } || streams
+                    .iter()
+                    .any(|(id, slot)| slot.state.pending_close.is_some() && !sent.contains(id));
+                if owes {
+                    drop(streams);
+                    continue;
+                }
+                self.out.finish_replay();
+                self.bump_credit();
+                return;
             }
-            for (i, frame) in closes.iter().enumerate() {
+            for (i, (frame, _detached)) in closes.iter().enumerate() {
                 if self.out.send(frame.clone()).await.is_err() {
-                    // The transport died mid-flush: requeue what did
-                    // not go out for the next attach.
+                    // The transport died mid-flush: requeue the
+                    // detached-sourced CLOSEs that did not go out
+                    // for the next attach. Slot closes are still in
+                    // their slots and are owed again regardless.
                     let mut q = self
                         .detached_closes
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    for frame in &closes[i..] {
-                        if let Frame::Close { id, reason } = frame {
+                    for (frame, detached) in &closes[i..] {
+                        if *detached && let Frame::Close { id, reason } = frame {
                             q.push((*id, *reason));
                         }
                     }
@@ -885,7 +986,6 @@ impl Inner {
                 }
             }
         }
-        self.finish_replay();
     }
 
     /// Send one chunk of stream bytes from the pump. v1: straight to
@@ -1497,6 +1597,22 @@ async fn dial(inner: &Arc<Inner>, id: u32, cdp: CdpTarget) {
     let mut tcp = stream;
     let mut local = local;
     let _ = tokio::io::copy_bidirectional(&mut tcp, &mut local).await;
+    if inner.version == WIRE_VERSION_V2 {
+        // v2 (Nyx review, PR #432): do NOT remove the slot here.
+        // `close_stream` drops the slot's retained, unacknowledged
+        // tail, so a CDP-initiated close while parked — or on a
+        // transport that dies before the ACK — would deliver a clean
+        // EOF with the tail silently truncated. The pump owns this
+        // close: dropping `local` gives it EOF on its read side, it
+        // breaks and `end_stream` records the CLOSE behind the
+        // retained frames (replayed on the next attach, behind the
+        // tail). Await the pump so that has happened before `dial`
+        // returns. The slot itself goes away when the peer's CLOSE
+        // arrives, or at teardown.
+        drop(local);
+        let _ = pump.await;
+        return;
+    }
     pump.abort();
     inner.close_stream(id, CLOSE_NORMAL).await;
 }
@@ -1737,6 +1853,106 @@ mod tests {
                 reason: CLOSE_NORMAL,
             },
             "the replay re-sent the CLOSE on the new transport"
+        );
+
+        // Duet review, PR #432: a replayed CLOSE survives TWO drops,
+        // not one. The slot's CLOSE is not taken by a replay: a
+        // third attach — after a second detach on which the peer
+        // read nothing at all — replays the data and the CLOSE
+        // behind it again. (The second attach below queues both
+        // onto a transport that dies unread, the flapping link of
+        // #429; the obligation ends only with the slot's removal.)
+        inner.detach_transport();
+        let (second_transport, _unread_peer) = tokio::io::duplex(64 * 1024);
+        inner.attach_transport(second_transport).unwrap();
+        inner.replay_on_attach().await;
+        inner.detach_transport();
+        let (third_transport, mut third_peer) = tokio::io::duplex(64 * 1024);
+        inner.attach_transport(third_transport).unwrap();
+        inner.replay_on_attach().await;
+        assert_eq!(
+            read_frame_v2(&mut third_peer).await.unwrap(),
+            Frame::Data2 {
+                id: 7,
+                offset: 0,
+                payload: b"tail".to_vec(),
+            }
+        );
+        assert_eq!(
+            read_frame_v2(&mut third_peer).await.unwrap(),
+            Frame::Close {
+                id: 7,
+                reason: CLOSE_NORMAL,
+            },
+            "the CLOSE replayed again on the third attach, behind the data"
+        );
+        inner.fail_all();
+    }
+
+    /// REQ-ARCH-006 (Nyx review R1, PR #432): a state subscription
+    /// taken before the caller's check neither spins nor loses a
+    /// wakeup. While nothing changes, `changed()` on it stays
+    /// pending; a detach that lands between the check and the wait
+    /// still resolves it.
+    #[tokio::test]
+    async fn state_subscription_waits_for_the_next_change_only() {
+        let inner = make_inner_v(Role::Broker, WIRE_VERSION_V2);
+        let (transport, _peer) = tokio::io::duplex(64 * 1024);
+        inner.attach_transport(transport).unwrap();
+        inner.finish_replay();
+
+        // Subscription first, then the check, then the wait — the
+        // loop-caller pattern.
+        let mut sub = inner.subscribe();
+        assert!(inner.transport_up());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), sub.changed())
+                .await
+                .is_err(),
+            "changed() must stay pending while nothing changes (no busy-spin)"
+        );
+        // A change landing after the check wakes the same
+        // subscription: no lost wakeup.
+        let mut sub = inner.subscribe();
+        assert!(inner.transport_up());
+        inner.detach_transport();
+        tokio::time::timeout(Duration::from_secs(2), sub.changed())
+            .await
+            .expect("a detach after the check must wake the subscription");
+        inner.fail_all();
+    }
+
+    /// REQ-ARCH-006 (Nyx review R3, PR #432): a CLOSE recorded once
+    /// a replay has fully finished takes the live sender at once —
+    /// the replay gate is already open, so nothing waits for a next
+    /// attach that may never come.
+    #[tokio::test]
+    async fn close_after_a_completed_replay_goes_out_on_the_live_transport() {
+        let inner = make_inner_v(Role::Broker, WIRE_VERSION_V2);
+        let (inbound_tx, _inbound_rx) = mpsc::channel(STREAM_QUEUE);
+        inner
+            .streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                7,
+                Slot {
+                    inbound: inbound_tx,
+                    ack: None,
+                    state: StreamState::default(),
+                },
+            );
+        let (transport, mut peer) = tokio::io::duplex(64 * 1024);
+        inner.attach_transport(transport).unwrap();
+        inner.replay_on_attach().await;
+        inner.end_stream(7, CLOSE_NORMAL).await;
+        assert_eq!(
+            read_frame_v2(&mut peer).await.unwrap(),
+            Frame::Close {
+                id: 7,
+                reason: CLOSE_NORMAL,
+            },
+            "a CLOSE after the replay must go out on the live transport"
         );
         inner.fail_all();
     }

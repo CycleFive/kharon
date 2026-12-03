@@ -1154,13 +1154,28 @@ where
             // `Ok(Err(failure))`: the hello could not be read, and the
             // failure reports the offered version when knowable (a
             // truncated hello included). `Err(_)`: the deadline ran
-            // out mid-hello — the version is unknowable here.
+            // out mid-hello — the version byte that may already have
+            // arrived is lost with the timed-out future, so the
+            // version is unknowable here.
             let offered = match &failed {
                 Ok(Err(failure)) => failure.version,
                 _ => None,
             };
             if transport == SessionTransport::Ws {
                 hub.ws_refused_auth.fetch_add(1, Ordering::Relaxed);
+            }
+            if failed.is_err() {
+                // Deadline mid-hello (Nyx review, PR #432): write NO
+                // refusal. Shaping one from `offered = None` would
+                // send the v1-shaped `AUTH_PROTOCOL` — the authentic
+                // downgrade signal — to a peer whose v2 hello merely
+                // stalled past the deadline (its own leg timeout is
+                // longer; the clock here started before the TLS
+                // handshake). Dropping the connection gives the agent
+                // EOF: an ordinary failed dial, retried the same way
+                // by v1 and v2 agents alike, with no downgrade and no
+                // discarded parked core.
+                return None;
             }
             // The slot is still held here, so this write may not outlive
             // the socket's deadline either. Best effort: a write that is
@@ -1169,7 +1184,9 @@ where
             // a v1-shaped `AUTH_PROTOCOL` is a v2 agent's downgrade
             // signal, so a peer known to have offered v2 gets a
             // v2-shaped refusal; the v1 shape is kept for a v1 offer
-            // and for an unknown version byte.
+            // and for a completed read whose version byte never
+            // arrived (EOF before byte 5). The deadline case above
+            // is the only no-write path.
             let bound = deadline.min(Instant::now() + TRAILING_HELLO_WRITE);
             if offered == Some(WIRE_VERSION_V2) {
                 let _ = timeout_at(
@@ -1519,6 +1536,14 @@ async fn serve_v2<S>(
     tokio::pin!(expiry);
     let mut parked_deadline: Option<Instant> = None;
     let teardown = loop {
+        // The state subscription is taken BEFORE the state is
+        // evaluated (REQ-ARCH-006, Nyx review on PR #432): a detach
+        // landing between the checks below and the `select!` wait
+        // must still wake it. A bare `session.changed()` here cloned
+        // receivers that never mark values seen, so after the first
+        // attach it resolved at once on every pass — this loop spun
+        // for the session's whole life.
+        let mut state_change = session.subscribe_changed();
         // State is evaluated at the top of every pass, not only on a
         // `changed()` wake: a transport that detached before this task
         // first waited has already changed, and no second change is
@@ -1600,7 +1625,7 @@ async fn serve_v2<S>(
                 session.shutdown();
                 break true;
             }
-            () = session.changed() => {}
+            () = state_change.changed() => {}
         }
     };
     // The carrier the session is actually on: a resume may have
@@ -2235,6 +2260,86 @@ mod tests {
         assert_eq!(refusal.len(), 6);
         assert_eq!(refusal[4], kharon_connector::WIRE_VERSION);
         assert_eq!(refusal[5], AUTH_PROTOCOL);
+    }
+
+    /// REQ-ARCH-006 (Nyx review R4, PR #432): a v2 hello truncated
+    /// after the version byte, with the connection held open past
+    /// the pre-auth deadline, gets NO refusal at all. The deadline
+    /// branch used to shape a v1 `AUTH_PROTOCOL` from the lost
+    /// version byte — the authentic downgrade signal — so a v2
+    /// agent whose hello merely stalled would downgrade for the
+    /// life of its process and discard its parked core. Now the
+    /// deadline drops the connection: the agent reads EOF, an
+    /// ordinary failed dial.
+    #[tokio::test]
+    async fn hello_deadline_mid_v2_hello_writes_no_refusal() {
+        use kharon_connector::{TlsVersions, connect_pinned_stream, server_config_from_pem_with};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pin = kharon_connector::pin_of_der(certified.cert.der());
+        let server_cfg = server_config_from_pem_with(
+            certified.cert.pem().as_bytes(),
+            certified.key_pair.serialize_pem().as_bytes(),
+            TlsVersions::Tls13Only,
+        )
+        .unwrap();
+        let (hub, _) = hub();
+        let hub = Arc::new(hub);
+        let permit = hub.auth.clone().try_acquire_owned().unwrap();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let task = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            async move {
+                authenticate(
+                    server_io,
+                    peer,
+                    SessionTransport::Tls,
+                    TlsAcceptor::from(server_cfg),
+                    &hub,
+                    deadline,
+                    permit,
+                )
+                .await
+                .is_none()
+            }
+        });
+        let mut client = connect_pinned_stream("localhost", pin, client_io, TlsVersions::Tls13Only)
+            .await
+            .unwrap();
+        let mut sink = [0u8; 1024];
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(300), client.read(&mut sink)).await
+        {
+            assert!(n > 0, "server closed during the handshake");
+        }
+        // A v2 hello record promising 64 bytes; 12 arrive (magic +
+        // version byte among them), then the client stalls with the
+        // connection open, past the deadline.
+        let mut full = kharon_connector::MAGIC.to_vec();
+        full.push(kharon_connector::WIRE_VERSION_V2);
+        full.extend_from_slice(b"assistant-tunnel-token-and-resume-padding");
+        let mut record = 64u32.to_be_bytes().to_vec();
+        record.extend_from_slice(&full[..12]);
+        client.write_all(&record).await.unwrap();
+        client.flush().await.unwrap();
+        // No refusal record may arrive: the read runs into the
+        // server dropping the connection at the deadline (EOF or a
+        // TLS close error), never a 4-byte length prefix.
+        let mut len_buf = [0u8; 4];
+        let read = tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut len_buf))
+            .await
+            .expect("the server must close the connection at the deadline");
+        assert!(
+            read.is_err(),
+            "a deadline mid-v2-hello must write no refusal, got bytes {len_buf:?}"
+        );
+        assert!(
+            task.await.unwrap(),
+            "authenticate refused the peer (by dropping it)"
+        );
     }
 
     /// A parked v2 session for "assistant", resume hash `hash1`. The
@@ -3015,10 +3120,19 @@ mod tests {
 
     /// The other two wipe paths of the same posture, at pair level:
     /// after an ACK the retained copy is gone, and after an overflow
-    /// close the parked buffer is gone. Each phase runs in its own
-    /// runtime, which is dropped before the scan: the scan then
-    /// measures a process whose protocol tasks are all gone, and any
-    /// surviving copy would be a genuine leak, not a live buffer.
+    /// close the parked buffer is gone. The two phases measure
+    /// differently, on purpose (Nyx review on PR #432):
+    /// - The ACK phase scans LIVE — after the ACK, before any
+    ///   shutdown, with no heap scrub — against a parked baseline
+    ///   taken with the same needle in the same process. A scrubbed
+    ///   teardown scan cannot tell zeroize from free (a freed but
+    ///   un-wiped `Retained` would scan as 0 once the scrub
+    ///   overwrites its chunk); a live scan can: the count must drop
+    ///   by the retained copy while every task is still running.
+    /// - The overflow phase stays teardown-based (scan after the
+    ///   runtime drops, scrubbed, residual bound): the overflow
+    ///   close's claim is that no copy SURVIVES the close, which is
+    ///   what a post-teardown scan measures.
     #[test]
     fn v2_canary_scan_after_ack_and_after_overflow_close() {
         use kharon_connector::{REPLAY_BUFFER_BYTES, spawn_broker_v2};
@@ -3064,39 +3178,73 @@ mod tests {
             let core = agent_core(cdp).unwrap();
             core.attach(agent_io).await;
             let mut io = broker.open_stream().await.unwrap();
+            // Park both cores and write the canary into the broker's
+            // replay buffer: the baseline scan (live, no scrub)
+            // counts the retained `Zeroizing` copy among the transit
+            // copies, with no ACK able to land while detached.
+            broker.detach_transport();
+            core.detach_transport();
             io.write_all(canary.as_bytes()).await.unwrap();
-            // The agent ACKs as its inbound queue drains (the write
-            // to the CDP socket is what drains it), so the sink's
-            // count reaching the canary length means the ACK is on
-            // its way; the broker drops the retained copy when it
-            // processes it.
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+            }
+            let baseline = scan_hits(&canary);
+            assert!(
+                baseline >= 1,
+                "the parked canary must be present in live retained state"
+            );
+            // Resume: the replay delivers the canary to the sink,
+            // the agent ACKs, and the broker drops (wipes) the
+            // retained copy on processing the ACK.
+            let (broker_io, agent_io) = tokio::io::duplex(256 * 1024);
+            broker.attach(broker_io).await;
+            core.attach(agent_io).await;
             wait_until("the sink received the canary", || {
                 received.load(Ordering::SeqCst) >= canary.len()
             })
             .await;
+            // The ACK-phase scan: after the ACK, before ANY shutdown,
+            // no scrub. A raw count cannot isolate the retained copy
+            // on its own — delivering the canary creates agent-side
+            // transit copies the parked baseline never had — so the
+            // comparison is A/B, in this same live process: churn
+            // filler through the stream (overwriting both pumps'
+            // live transit buffers, so they are common to both
+            // scans), scan, then park and write the canary AGAIN so
+            // a retained copy exists once more, and scan again. The
+            // two scans differ by the retained copy (and the broker
+            // pump buffer's fresh transit copy of the second write,
+            // which the filler had zeroed): the post-ACK count must
+            // sit below the re-parked count by at least the retained
+            // copy. That drop is the ACK wipe, observed live — a
+            // freed-but-unwiped `Retained` would still be counted in
+            // the post-ACK scan, scrub or no scrub.
+            let filler = vec![0u8; 8192];
+            for _ in 0..8 {
+                io.write_all(&filler).await.unwrap();
+            }
+            wait_until("the sink received the filler", || {
+                received.load(Ordering::SeqCst) >= canary.len() + 8 * 8192
+            })
+            .await;
+            let after_ack = scan_hits(&canary);
+            broker.detach_transport();
+            core.detach_transport();
+            io.write_all(canary.as_bytes()).await.unwrap();
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+            }
+            let reparked = scan_hits(&canary);
+            assert!(
+                reparked > after_ack,
+                "the ACK must drop the count by at least the retained copy: \
+                 after ACK {after_ack}, re-parked {reparked} (parked baseline {baseline})"
+            );
             drop(io);
             broker.shutdown();
             core.shutdown();
         });
         drop(rt);
-        // Not exactly zero, and here is why that is the honest
-        // bound for an in-process scan: two copies persist at fixed
-        // offsets in this test thread's allocator arena across the
-        // teardown of every protocol handle and the runtime itself,
-        // untouched by the heap scrub — they sit in long-lived
-        // allocations of the test process's own infrastructure that
-        // a whole-process scan cannot attribute, not in any buffer
-        // the protocol still owns (every core, stream, task and the
-        // runtime are dropped above). What the ACK wipe governs —
-        // the retained `Zeroizing` copy — is gone: the count
-        // collapses from the in-flight level to this residual, and
-        // the parked canary of the previous test, which is never in
-        // flight, scans to exactly zero after grace teardown.
-        let hits = scan_after_scrub_sync(&canary);
-        assert!(
-            hits <= 2,
-            "after an ACK only the test arena's residual copies may remain, got {hits}"
-        );
 
         // ---- after an overflow close ----
         let canary = runtime_canary("SCANOVF");

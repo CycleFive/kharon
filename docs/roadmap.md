@@ -1,10 +1,10 @@
 # Roadmap
 
-Status: updated 2026-11-26. kharon ships on rolling releases. The
+Status: updated 2026-12-04. kharon ships on rolling releases. The
 latest release is
-[v0.5.0](https://github.com/CycleFive/kharon/releases/tag/v0.5.0)
-(teach mode). OpenClaw and Hermes have been supported since
-[v0.4.0](https://github.com/CycleFive/kharon/releases/tag/v0.4.0).
+[v0.6.0](https://github.com/CycleFive/kharon/releases/tag/v0.6.0)
+(guided first-run setup). OpenClaw and Hermes have been supported
+since [v0.4.0](https://github.com/CycleFive/kharon/releases/tag/v0.4.0).
 This page doesn't promise a platform or a feature for any particular
 version.
 
@@ -50,6 +50,7 @@ together in v0.4.0.
 | v0.3.0 | 2026-11-14 | Dashboard connector auth (N3 phase 2). |
 | v0.4.0 | 2026-11-23 | `kharon_open`, zero-config Hermes (`DevToolsActivePort`), opt-in post-submit scrub. **OpenClaw and Hermes supported.** |
 | v0.5.0 | 2026-11-26 | Teach mode: login methods, the player and the per-site registry (M2). Test pages only until [#393](https://github.com/CycleFive/kharon/issues/393) lands. |
+| v0.6.0 | 2026-11-30 | Guided first run: `kharon setup`, the one-shot agent-host bundle and `kharon doctor` (M3). |
 
 The release notes on GitHub are the full record.
 
@@ -259,13 +260,24 @@ a design decision in M2 and rejected
 ([note](superpowers/specs/2026-11-25-teach-never-in-page-design.md)).
 The ladder tops out at `milliseconds` for agent replay.
 
-Before teach mode is used on real sites,
-[#393](https://github.com/CycleFive/kharon/issues/393) has to land
-(Lothrop, 2026-11-25). It makes a first `method_drift` refuse only
-that fill, marks the entry stale only when drift repeats or comes
-from another agent, and adds a value-free pre-check so a drift
-doesn't spend the grant. Until then, teach mode is for the test pages
-only.
+Lothrop ruled on 2026-11-25 that
+[#393](https://github.com/CycleFive/kharon/issues/393) had to land
+before teach mode was used on real sites. It landed on 2026-12-01: a
+first `method_drift` refuses only that fill, the entry goes stale only
+when drift repeats or comes from another agent, and a value-free
+pre-check keeps a drift from spending the grant. The drift re-run on
+the test pages passed on 2026-12-02
+([#422](https://github.com/CycleFive/kharon/issues/422), part A).
+#393 is on master and not yet in a release.
+
+The first real-site run passed on 2026-12-04 (#422 part B, M4 exit
+criterion 5). A person taught the OpenStreetMap login with throwaway
+credentials, the recording converted to a `form_post` method, and the
+owner imported it on the kharon-407 test instance. An agent fill
+through kharon then succeeded at the `milliseconds` rung, and the
+registry recorded `last=succeeded`. No secret values appeared in the
+run's logs. A site whose login needs a per-site anti-bot step stays
+out of scope; that belongs to a site-specific integration.
 
 ## Parked / not planned
 

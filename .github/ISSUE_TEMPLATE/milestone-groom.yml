@@ -33,7 +33,7 @@ body:
     attributes:
       label: Checklist
       options:
-        - label: Fill in the milestone (the prior Close-out created it with a title only). Put its goal and exit criteria in the description and set a due date.
+        - label: Fill in the milestone (the prior Close-out created it with a title only). Put its goal and exit criteria in the description and set a due date 7 days after this issue closes; a later date needs its reason written in the description.
         - label: "Sweep `next` (see `docs/milestone-chores.md`): read every open issue in `next`, with no milestone, or labeled `parked`. Close done or stale issues with a link to the proof, close duplicates into the survivor, and fold nits into the open rolling list. Post the result below as one action list; judgment-call closes wait for Lothrop's ✅."
         - label: Confirm every `parked` label still matches Lothrop's last word on that issue. Don't start, unpark, or re-milestone a parked issue in the sweep.
         - label: Pull issues from `next` (and from the prior milestone's leftovers) into this milestone, or write new ones, covering this scope and only this scope.

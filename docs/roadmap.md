@@ -2,9 +2,9 @@
 
 Status: updated 2026-12-04. kharon ships on rolling releases. The
 latest release is
-[v0.6.0](https://github.com/CycleFive/kharon/releases/tag/v0.6.0)
-(guided first-run setup). OpenClaw and Hermes have been supported
-since [v0.4.0](https://github.com/CycleFive/kharon/releases/tag/v0.4.0).
+[v0.7.0](https://github.com/CycleFive/kharon/releases/tag/v0.7.0)
+(teach mode cleared for real sites). OpenClaw and Hermes have been
+supported since [v0.4.0](https://github.com/CycleFive/kharon/releases/tag/v0.4.0).
 This page doesn't promise a platform or a feature for any particular
 version.
 
@@ -51,6 +51,7 @@ together in v0.4.0.
 | v0.4.0 | 2026-11-23 | `kharon_open`, zero-config Hermes (`DevToolsActivePort`), opt-in post-submit scrub. **OpenClaw and Hermes supported.** |
 | v0.5.0 | 2026-11-26 | Teach mode: login methods, the player and the per-site registry (M2). Test pages only until [#393](https://github.com/CycleFive/kharon/issues/393) lands. |
 | v0.6.0 | 2026-11-30 | Guided first run: `kharon setup`, the one-shot agent-host bundle and `kharon doctor` (M3). |
+| v0.7.0 | 2026-12-04 | Teach mode cleared for real sites: stale-method rules and the first real-site run (M4). Resumable connector sessions (wire v2) and recoverable fills. |
 
 The release notes on GitHub are the full record.
 
@@ -268,7 +269,8 @@ when drift repeats or comes from another agent, and a value-free
 pre-check keeps a drift from spending the grant. The drift re-run on
 the test pages passed on 2026-12-02
 ([#422](https://github.com/CycleFive/kharon/issues/422), part A).
-#393 is on master and not yet in a release.
+#393 shipped in
+[v0.7.0](https://github.com/CycleFive/kharon/releases/tag/v0.7.0).
 
 The first real-site run passed on 2026-12-04 (#422 part B, M4 exit
 criterion 5). A person taught the OpenStreetMap login with throwaway

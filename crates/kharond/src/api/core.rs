@@ -69,6 +69,7 @@ use super::grant::{
 use super::meta::{ItemMeta, matches_origin, matches_query};
 use super::notify::ApprovalNotifier;
 use super::open::{OpenResult, verifiable_login_url};
+use super::oplog::{OpEvent, OpSink};
 use super::rate::{FillBacking, RateDenied, RateLimiter, RatePolicy};
 use super::rollback::RollbackGuard;
 use super::token::TokenStore;
@@ -474,6 +475,10 @@ pub struct Broker<S: VaultView, C: Clock = SystemClock> {
     tokens: TokenStore,
     lock: Mutex<LockController<S, C>>,
     audit: Arc<Mutex<Box<dyn AuditSink>>>,
+    /// Operator log lines for fill outcomes and grant decisions
+    /// (#435): the value-free trace beside the audit record, printed
+    /// to stderr unless a test sink replaces it.
+    op_log: OpSink,
     origin_cfg: OriginConfig,
     clock_skew: ClockSkewGate,
     fill_backend: Option<Arc<dyn FillBackend>>,
@@ -602,6 +607,9 @@ struct DispatchGuard<'b, S: VaultView, C: Clock> {
     plan: FillPlan,
     plan_wiped: Option<&'b PlanWipedHook>,
     audit: &'b Arc<Mutex<Box<dyn AuditSink>>>,
+    /// Operator log lines (#435): an aborted fill's line is emitted
+    /// here, beside its best-effort `fill_aborted` append.
+    op_log: &'b OpSink,
     abort_entry: Option<Entry>,
     /// The grant store and the grant whose use this fill spent at
     /// admission (REQ-APR-008).
@@ -653,7 +661,18 @@ impl<S: VaultView, C: Clock> Drop for DispatchGuard<'_, S, C> {
                 .audit
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .append(entry);
+                .append(entry.clone());
+            // #435: the aborted fill's one operator line, from the
+            // same fields its `fill_aborted` entry carries.
+            (self.op_log)(&OpEvent::fill(
+                entry.request_id.clone(),
+                entry.grant_id.clone(),
+                entry.item_id.clone(),
+                entry.live_origin.as_deref().and_then(super::oplog::site_of),
+                None,
+                "aborted",
+                entry.detail_code.as_deref(),
+            ));
         }
     }
 }
@@ -767,6 +786,7 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
             tokens,
             lock: Mutex::new(lock),
             audit: Arc::new(Mutex::new(audit)),
+            op_log: super::oplog::stderr_sink(),
             origin_cfg,
             clock_skew: ClockSkewGate::default(),
             fill_backend: None,
@@ -1107,6 +1127,51 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
     pub fn with_plan_wiped_hook(mut self, hook: PlanWipedHook) -> Self {
         self.plan_wiped = Some(hook);
         self
+    }
+
+    /// Send operator log lines (#435) to `sink` instead of stderr
+    /// (tests capture the lines and scan them for canaries).
+    pub fn with_op_log_sink(mut self, sink: OpSink) -> Self {
+        self.op_log = sink;
+        self
+    }
+
+    /// Emit one operator log line (#435). Called only after the
+    /// outcome's / decision's audit append has succeeded, from that
+    /// append's call site, so the line count mirrors REQ-AUD-003's
+    /// exactly-one-entry rule: one line per fill outcome and per
+    /// grant decision, and none for sub-steps (a `fill_dispatch`, a
+    /// scrub, a deduped request retry) or for an append that failed.
+    fn log_op(&self, event: &OpEvent) {
+        (self.op_log)(event);
+    }
+
+    /// The operator line for a `request_grant` refusal that created
+    /// no request (#435): no request or grant id exists, and the
+    /// validated claim names the site.
+    fn log_grant_refusal(&self, args: &GrantRequestArgs, status: &str, detail: Option<&str>) {
+        self.log_op(&OpEvent::grant(
+            None,
+            None,
+            Some(args.item_id.clone()),
+            super::oplog::site_of(&args.expected_origin),
+            status,
+            detail,
+        ));
+    }
+
+    /// The operator line for a grant decision recorded on `req`
+    /// (creation, denial, timeout, drop): the request's own ids and
+    /// observed origin, as its audit entry carries.
+    fn log_grant_on(&self, req: &GrantRequest, status: &str, detail: Option<&str>) {
+        self.log_op(&OpEvent::grant(
+            Some(req.id.clone()),
+            req.grant_id.clone(),
+            Some(req.item_id.clone()),
+            super::oplog::site_of(&req.observed_origin),
+            status,
+            detail,
+        ));
     }
 
     /// The fill policy in force.
@@ -1568,6 +1633,20 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                             .detail_code(code),
                         &client_ip,
                     ))?;
+                    // #435: this refusal is the fill's outcome entry;
+                    // it gets the fill's one operator line.
+                    self.log_op(&OpEvent::fill(
+                        Some(request_id.clone()),
+                        req.grant_id
+                            .as_deref()
+                            .filter(|g| super::grant::is_grant_id_shaped(g))
+                            .map(str::to_owned),
+                        Some(req.item_id.clone()),
+                        super::oplog::site_of(&req.expected_origin),
+                        None,
+                        result.status,
+                        Some(code),
+                    ));
                     result.request_id = Some(id.clone());
                     return Ok(Outcome::Fill(result));
                 }
@@ -1631,6 +1710,16 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
             lock.poll();
             if lock.is_locked() {
                 self.append(base(event).result("locked"))?;
+                // #435: the locked outcome's operator line.
+                self.log_op(&OpEvent::fill(
+                    Some(request_id.clone()),
+                    presented.map(str::to_owned),
+                    Some(req.item_id.clone()),
+                    super::oplog::site_of(&req.expected_origin),
+                    None,
+                    "locked",
+                    None,
+                ));
                 return Err(ApiError::LOCKED);
             }
         }
@@ -1652,6 +1741,18 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                     RateDenied::Limited => "fill_rate_limited",
                 };
                 self.append(base(event).result("rate_limited").detail_code(detail))?;
+                // #435: the rate-limited outcome's operator line
+                // (the `rate_limit` entry below is not an outcome
+                // and emits none).
+                self.log_op(&OpEvent::fill(
+                    Some(request_id.clone()),
+                    presented.map(str::to_owned),
+                    Some(req.item_id.clone()),
+                    super::oplog::site_of(&req.expected_origin),
+                    None,
+                    "rate_limited",
+                    Some(detail),
+                ));
                 self.append(stamp(
                     Entry::new(Event::RateLimit)
                         .agent_id(agent.id.clone())
@@ -1678,6 +1779,16 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
         let status = match resolved {
             Err(Unresolved::Locked) => {
                 self.append(base(event).result("locked"))?;
+                // #435: the locked outcome's operator line.
+                self.log_op(&OpEvent::fill(
+                    Some(request_id.clone()),
+                    presented.map(str::to_owned),
+                    Some(req.item_id.clone()),
+                    super::oplog::site_of(&req.expected_origin),
+                    None,
+                    "locked",
+                    None,
+                ));
                 return Err(ApiError::LOCKED);
             }
             Err(Unresolved::Refused(status)) => status,
@@ -1717,6 +1828,7 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                     plan,
                     plan_wiped: self.plan_wiped.as_ref(),
                     audit: &self.audit,
+                    op_log: &self.op_log,
                     abort_entry: None,
                     grants: &self.grants,
                     lock: &self.lock,
@@ -1808,6 +1920,32 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
             None => entry,
         };
         self.append(entry)?;
+        // #435: the fill's one operator line, mirroring the outcome
+        // entry just appended (same request id, grant, rung, status
+        // and detail). The site is the live origin when the fill
+        // observed one, else the validated claim's origin. The scrub
+        // entry below is not an outcome and emits no line.
+        {
+            let (log_status, log_detail) = if status == FillStatus::Engine(FillOutcome::Timeout) {
+                ("timeout", Some("deadline_expired"))
+            } else {
+                (status.status(), method_detail.or(status.detail()))
+            };
+            self.log_op(&OpEvent::fill(
+                Some(request_id.clone()),
+                admitted_grant
+                    .clone()
+                    .or_else(|| presented.map(str::to_owned)),
+                Some(req.item_id.clone()),
+                live_origin
+                    .as_deref()
+                    .and_then(super::oplog::site_of)
+                    .or_else(|| super::oplog::site_of(&req.expected_origin)),
+                method_rung,
+                log_status,
+                log_detail,
+            ));
+        }
         // #355: the scrub's own entry, after the fill outcome. Best
         // effort — a failed append does not turn a filled reply into
         // `audit_failed`, and the entry carries no value. A timeout
@@ -2087,6 +2225,10 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
             );
         if created {
             self.append(stamp(Self::grant_creation_entry(&greq), client_ip))?;
+            // #435: the created request's operator line (`pending`,
+            // or `origin_mismatch` for a request born refused). A
+            // deduped retry created nothing and emits none.
+            self.log_grant_on(&greq, greq.state.as_str(), None);
             if greq.state == RequestState::Pending {
                 self.mint_approval_tokens(&greq.id);
                 self.notify_grant_request(&greq);
@@ -2154,12 +2296,14 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                 Err(_) => {
                     drop(lock);
                     self.append(base("locked"))?;
+                    self.log_grant_refusal(&args, "locked", None);
                     return Err(ApiError::LOCKED);
                 }
             }
         };
         if !known {
             self.append(base("not_found"))?;
+            self.log_grant_refusal(&args, "not_found", None);
             return Ok(Outcome::GrantRequest(GrantRequestBody::refused(
                 "not_found",
             )));
@@ -2170,6 +2314,7 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
         // body returns, matching the fill path (#195, REQ-AUD-003).
         if self.claim_pre_refused(&args.expected_origin) {
             self.append(base("origin_mismatch").detail_code("insecure_context"))?;
+            self.log_grant_refusal(&args, "origin_mismatch", Some("insecure_context"));
             return Ok(Outcome::GrantRequest(
                 GrantRequestBody::refused_with_detail("origin_mismatch", "insecure_context"),
             ));
@@ -2189,6 +2334,7 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                     Ok(o) => o,
                     Err(_) => {
                         self.append(base("timeout"))?;
+                        self.log_grant_refusal(&args, "timeout", None);
                         return Ok(Outcome::GrantRequest(GrantRequestBody::refused("timeout")));
                     }
                 }
@@ -2197,6 +2343,7 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
         };
         let Some(observed) = observed else {
             self.append(base("target_not_owned"))?;
+            self.log_grant_refusal(&args, "target_not_owned", None);
             return Ok(Outcome::GrantRequest(GrantRequestBody::refused(
                 "target_not_owned",
             )));
@@ -2225,6 +2372,7 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                             Err(_) => {
                                 drop(lock);
                                 self.append(base("not_found"))?;
+                                self.log_grant_refusal(&args, "not_found", None);
                                 return Ok(Outcome::GrantRequest(GrantRequestBody::refused(
                                     "not_found",
                                 )));
@@ -2233,6 +2381,7 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                         Err(_) => {
                             drop(lock);
                             self.append(base("locked"))?;
+                            self.log_grant_refusal(&args, "locked", None);
                             return Err(ApiError::LOCKED);
                         }
                     }
@@ -2257,6 +2406,16 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                         .origin(observed)
                         .grant_id(grant.id.clone()),
                 )?;
+                // #435: the reuse is a grant decision with no new
+                // request: the line names the grant it returned.
+                self.log_op(&OpEvent::grant(
+                    None,
+                    Some(grant.id.clone()),
+                    Some(args.item_id.clone()),
+                    super::oplog::site_of(&grant.origin),
+                    "existing_grant",
+                    None,
+                ));
                 return Ok(Outcome::GrantRequest(GrantRequestBody::existing(&grant)));
             }
         }
@@ -2274,6 +2433,9 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
             );
         if created {
             self.append(stamp(Self::grant_creation_entry(&greq), &client_ip))?;
+            // #435: the created request's operator line, as in
+            // `pending_for_fill`.
+            self.log_grant_on(&greq, greq.state.as_str(), None);
             if greq.state == RequestState::Pending {
                 self.mint_approval_tokens(&greq.id);
                 self.notify_grant_request(&greq);
@@ -2327,6 +2489,8 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                     .restore_pending(&req.id);
                 return Err(GrantError::AuditFailed);
             }
+            // #435: the timeout denial's operator line.
+            self.log_grant_on(&req, "denied", Some("request_timeout"));
             count += 1;
         }
         Ok(count)
@@ -2426,6 +2590,19 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
             ctrl.release_idle_hold(&grant.id);
             return Err(GrantError::AuditFailed);
         }
+        // #435: the issued grant's operator line, once its
+        // `grant_issue` entry is durable (REQ-AUD-003, #193).
+        self.log_op(&OpEvent::grant(
+            Some(request_id.to_owned()),
+            Some(grant.id.clone()),
+            store
+                .request(request_id)
+                .map(|r| r.item_id.clone())
+                .or_else(|| grant_item_id(&grant)),
+            super::oplog::site_of(&grant.origin),
+            "issued",
+            None,
+        ));
         // The grant exists. Reset the idle timer from this approval.
         // Skipped when the opening poll locked an already-expired
         // session: touch on a locked controller is a no-op, and the
@@ -2468,6 +2645,8 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
                 .restore_pending(request_id);
             return Err(GrantError::AuditFailed);
         }
+        // #435: the owner denial's operator line.
+        self.log_grant_on(&req, "denied", Some("owner_denied"));
         Ok(req)
     }
 
@@ -2723,6 +2902,8 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
             // start (#130).
             self.append(dropped_request_entry(req, "agent_revoked"))
                 .map_err(|_| GrantError::AuditFailed)?;
+            // #435: the dropped request's denial line.
+            self.log_grant_on(req, "denied", Some("agent_revoked"));
         }
         Ok(removed.grants.len())
     }
@@ -2763,6 +2944,9 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
         }
         for req in &removed.pending {
             let _ = self.append(dropped_request_entry(req, "agent_revoked"));
+            // #435: the dropped request's denial line (best effort,
+            // like its append).
+            self.log_grant_on(req, "denied", Some("agent_revoked"));
         }
     }
 
@@ -2890,6 +3074,9 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
         }
         for req in &removed.pending {
             let _ = self.append(dropped_request_entry(req, "panic"));
+            // #435: the dropped request's denial line (best effort,
+            // like its append).
+            self.log_grant_on(req, "denied", Some("panic"));
         }
         // A panic ends every Connect as well (REQ-OAU-005,
         // REQ-REV-002): the OAuth store revokes the identities and

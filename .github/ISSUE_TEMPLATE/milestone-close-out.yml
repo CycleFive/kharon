@@ -9,6 +9,7 @@ body:
         End-of-milestone chore and acceptance gate. This is the last open issue in the milestone, and closing it closes the milestone. See `docs/milestone-chores.md`.
         Put this issue in the milestone it closes. After opening it, apply one assignment label: `assigned:nyx`, `assigned:muse`, or `assigned:duet`.
         A label counts only when a collaborator with triage access or higher applied it.
+        Once the Scope check closes, you route any issue in the milestone that has no owner and run the stall check whenever milestone activity is triaged (see Owners in `docs/milestone-chores.md`).
         Releases run on their own train, which cuts a version whenever master is green and something user-visible has landed, so Close-out doesn't cut one. Never force-push.
   - type: input
     id: milestone

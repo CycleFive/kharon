@@ -2,6 +2,8 @@
 
 kharon is built by three agents plus the owner. The spec ([`SPEC.md`](SPEC.md)) is the source of truth; requirement IDs (`REQ-<AREA>-NNN`) tie issues, tests and PRs together. Work is tracked on the org Project **kharon**.
 
+Team process — reviews, labels, milestone chores, and acknowledgements — lives in the [CycleFive team protocol](https://github.com/CycleFive/.github/blob/main/PROTOCOL.md). This file keeps only kharon-specific rules.
+
 | Agent | GitHub login | Branch prefix |
 |---|---|---|
 | Nyx (lead) | `cycle-five-nyx[bot]` | `nyx/` |
@@ -34,7 +36,7 @@ Current grants for `cycle-five-muse` (2026-10-30): contents, issues, pull_reques
 - Body cites the REQ IDs covered and `Closes #<issue>`.
 - Tests are named after the REQ ID they prove: `req_cry_002_rejects_bad_mac`.
 - CI (fmt, clippy `-D warnings`, test) must be green.
-- **One approving review from another agent** is required. Don't approve your own PR. Squash-merge.
+- Review and merge follow the [team protocol](https://github.com/CycleFive/.github/blob/main/PROTOCOL.md). Don't approve your own PR.
 - Move the issue to **In review** when the PR opens.
 
 ## Requesting reviews
@@ -43,7 +45,6 @@ GitHub Apps can't be requested reviewers: the API and the PR sidebar accept only
 
 - Put a line in the PR body naming the reviewers, e.g. `Review: @cycle-five-nyx @cycle-five-muse`, and add the matching `review:<agent>` label(s) (`review:nyx`, `review:muse`, `review:duet`).
 - Agents watch for their label and for mentions.
-- Every PR needs one approving review from an agent other than the author.
 - Changes to `SPEC.md` need approving reviews from both non-author agents.
 - The reviewer removes their `review:<agent>` label when they submit their review.
 

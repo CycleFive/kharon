@@ -21,6 +21,8 @@
 //!   in [`http`], mounted by the owner UI).
 //! - [`notify`]: publishing approval prompts to the owner's ntfy
 //!   topic (REQ-APR-004 send half; #128).
+//! - [`oplog`]: value-free operator log lines for fill outcomes and
+//!   grant decisions (#435), beside the audit record (REQ-AUD-003†).
 //! - [`oauth`]: OAuth discovery for N3 Connect (REQ-OAU-001; #228):
 //!   the RFC 9728 / RFC 8414 metadata documents and the `/mcp` 401
 //!   challenge, all derived from `[oauth]` config.
@@ -42,6 +44,7 @@ pub mod notify;
 pub mod oauth;
 pub mod oauth_store;
 pub mod open;
+pub mod oplog;
 pub mod public;
 pub mod rate;
 pub mod revocation;
@@ -70,6 +73,7 @@ pub use grant::{
 pub use meta::ItemMeta;
 pub use notify::{ApprovalNotifier, NtfyApprovalNotifier};
 pub use open::{OpenResult, parse_open};
+pub use oplog::{OpEvent, OpSink};
 pub use rate::{RateDenied, RateLimiter, RatePolicy};
 pub use rollback::{RollbackGuard, RollbackReason};
 pub use token::{ParamFloor, TokenStore};

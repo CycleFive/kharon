@@ -37,12 +37,13 @@ body:
         - label: "Sweep `next` (see `docs/milestone-chores.md`): read every open issue in `next`, with no milestone, or labeled `parked`. Close done or stale issues with a link to the proof, close duplicates into the survivor, and fold nits into the open rolling list. Post the result below as one action list; judgment-call closes wait for Lothrop's ✅."
         - label: Confirm every `parked` label still matches Lothrop's last word on that issue. Don't start, unpark, or re-milestone a parked issue in the sweep.
         - label: Pull issues from `next` (and from the prior milestone's leftovers) into this milestone, or write new ones, covering this scope and only this scope.
-        - label: Size each issue, apply type and priority labels, and put the issues in delivery order.
+        - label: "Size each issue, apply type and priority labels, and put the issues in delivery order in a table with an Owner column (order, issue, exit criterion, priority, size, owner)."
+        - label: Give every work issue exactly one owner by applying one `assigned:<agent>` label that matches its Owner column. Pick by lane and load; the chore rotation doesn't apply to work issues.
         - label: "For each gate in the exit criteria, list its consequences: the state changes that finishing it triggers elsewhere, written as conditional tasks (for example \"on canary pass: flip #346/#347 to supported\")."
         - label: Make sure this milestone's Scope check and Close-out issues exist and are in it.
         - label: Define the Scope check's trigger (a date or an event, fitted to the milestone's shape) and write it on the Scope check issue.
         - label: Confirm the `assigned:<agent>` label matches the dropdown. Don't use the label as a substitute for GitHub assignees.
-        - label: "Close this issue before work in the milestone starts, forwarding the consequences below — and any sweep items still awaiting Lothrop's ✅, listed in Notes — to the Scope check issue. From then on the Scope check's copy is the only living one."
+        - label: "Close this issue before work in the milestone starts, and only once every open issue in the milestone has exactly one `assigned:<agent>` label, forwarding the consequences below — and any sweep items still awaiting Lothrop's ✅, listed in Notes — to the Scope check issue. From then on the Scope check's copy is the only living one."
   - type: textarea
     id: scope
     attributes:

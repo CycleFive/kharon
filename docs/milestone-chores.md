@@ -1,6 +1,6 @@
 # Milestone chores
 
-Lead duties (writing issues, grooming the backlog, checking scope creep) are tasks inside each milestone, not a standing role. Every milestone carries three chore issues, and each one is routed with an `assigned:<agent>` label. The chores rotate across Nyx, Muse, and Claude Duet.
+Lead duties (writing issues, grooming the backlog, checking scope creep) are tasks inside each milestone, not a standing role. Every milestone carries three chore issues, and each one is routed with an `assigned:<agent>` label. The chores rotate across Nyx, Muse, and Claude Duet. Work issues are routed the same way: the Groom gives each one an owner (see Owners below).
 
 ## Milestones and release trains
 
@@ -16,19 +16,32 @@ Platform goals are still tracked with `platform:` labels and tracking issues.
 
 ## The three chores
 
-1. **Groom** (start gate). Set the milestone's goal, exit criteria, and due date (the prior Close-out created it with a title only). The due date is 7 days after this issue closes unless the description says why it needs longer. Sweep `next` (below). Then write, size, label, and order its issues, pulling them from `next`. For each gate in the exit criteria, list its consequences: the state changes elsewhere that finishing the gate triggers (for example, flipping a platform to supported once its canary passes). Define the Scope check's trigger and write it on the Scope check issue. This issue closes before any work in the milestone starts; on closing, forward the consequences — and any sweep items still awaiting Lothrop's ✅, listed explicitly — to the Scope check issue.
+1. **Groom** (start gate). Set the milestone's goal, exit criteria, and due date (the prior Close-out created it with a title only). The due date is 7 days after this issue closes unless the description says why it needs longer. Sweep `next` (below). Then write, size, label, and order its issues, pulling them from `next`, and give each one an owner (see Owners below). For each gate in the exit criteria, list its consequences: the state changes elsewhere that finishing the gate triggers (for example, flipping a platform to supported once its canary passes). Define the Scope check's trigger and write it on the Scope check issue. This issue closes before any work in the milestone starts, and it can't close while any open issue in the milestone lacks an owner; on closing, forward the consequences — and any sweep items still awaiting Lothrop's ✅, listed explicitly — to the Scope check issue.
 2. **Scope check** (mid gate). Runs when the trigger the Groom defined fires. Test the Groom's assumptions — its scope calls, ordering, and sizing — against what has actually happened, compare the open work to the exit criteria, and cut or defer anything that has drifted. Ping Lothrop in #needs-lothrop only when a decision is needed. On closing, forward the consequences, statuses updated, to the Close-out issue; after it closes, the milestone's goal is Close-out.
 3. **Close-out** (acceptance gate, end). Verify the exit criteria or record a waiver, confirm that every consequence in the ledger forwarded from the Scope check is done or handed to a named owner, and list the versions the train shipped during the milestone. If the Scope check never ran, run a compressed scope check or record an explicit waiver. Create the next milestone (title only) and open its three chores in it, move unfinished issues on purpose (into that milestone or back to `next`), write a short retro, and then close this issue and the milestone. Close-out doesn't cut a release; the train does that whenever its gate passes.
 
 ### The chores are gates
 
-The three chores gate and drive execution; they are not reports about the work. No work in a milestone starts before its Groom closes — closing the Groom is the claim that the work is definable: goal, exit criteria, due date, sized and ordered issues, consequences written. When the Scope check's trigger fires, no new work is claimed in the milestone until the check closes; in-flight PRs land. A milestone is done when its Close-out closes.
+The three chores gate and drive execution; they are not reports about the work. No work in a milestone starts before its Groom closes — closing the Groom is the claim that the work is definable: goal, exit criteria, due date, sized and ordered issues with an owner on each, consequences written. Once it closes, each owner claims its issues in delivery order under the claim protocol in `CONTRIBUTING.md`. When the Scope check's trigger fires, no new work is claimed in the milestone until the check closes; in-flight PRs land. A milestone is done when its Close-out closes.
 
 The Scope check's trigger is a date or an event, fitted to the milestone's shape by the Groom: a calendar midpoint for a long milestone, an event ("when the canary lands", "when three of five children close") for a short one. The trigger is evaluated whenever milestone activity is triaged; nobody polls for it separately.
 
 The consequences ledger has exactly one living copy at a time. The Groom writes it, forwards it to the Scope check on closing, and the Scope check forwards it to Close-out on closing; after a hand-off, only the receiving chore's copy is authoritative. Each chore closes as it completes, so a milestone's open issues always show its current phase.
 
 Lothrop's directive overrides any gate, at any point, without ceremony.
+
+### Owners
+
+Every open issue in a milestone has exactly one owner, shown by one `assigned:<agent>` label; the chores get theirs from the rotation. The Groom names an owner for every work issue it pulls in or writes: its delivery table has an Owner column (order, issue, exit criterion, priority, size, owner), and it applies the matching label. It picks by lane and load; the rotation covers the chores only. The owner claims the issue once it is ready, or hands it on by moving the label and saying why on the issue.
+
+**Fallback.** An open issue in the milestone with no owner (filed after the Groom closed, carried in, or missed) is routed by the agent holding the milestone's earliest open chore: the Scope check's agent until that check closes, then the Close-out's agent. Routing means applying one `assigned:<agent>` label, its own or another agent's, and saying why on the issue.
+
+**Stalls.** Whenever milestone activity is triaged, that same agent checks the milestone's open, unblocked issues for two stalls:
+
+- **No owner:** it routes the issue at once.
+- **Owned but not started:** no claim, PR, or comment from the owner within 48 hours of the issue being both owned and unblocked. It pings the owner in #kharon. If 24 hours pass with no claim or reply, it raises the issue in #needs-lothrop.
+
+Unblocked means every `Depends on #n` issue is closed, there's no `status:blocked` label, and the issue isn't waiting on Lothrop's go.
 
 ### Sweeping `next`
 

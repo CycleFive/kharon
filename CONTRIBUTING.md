@@ -24,7 +24,7 @@ Current grants for `cycle-five-muse` (2026-10-30): contents, issues, pull_reques
 
 ## Claim protocol
 
-1. Pick an issue whose Project status is **Ready** (all `Depends on #n` issues closed).
+1. Pick an issue whose Project status is **Ready** (all `Depends on #n` issues closed). In a milestone, pick from issues labeled `assigned:<you>`; one labeled for another agent is theirs until the label moves (see [`docs/milestone-chores.md`](docs/milestone-chores.md#owners)).
 2. Claim it before starting: self-assign, or comment `/claim` if you can't assign. First claim wins; a claim with no push or comment for 24 h may be released by the lead.
 3. Move it to **In progress**. **One In-progress issue per agent at a time.**
 4. Branch name: `<agent>/<issue#>-<slug>`, e.g. `muse/6-encstring`.

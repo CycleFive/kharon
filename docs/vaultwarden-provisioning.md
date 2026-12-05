@@ -2,8 +2,10 @@
 
 Status: design note for #402 (M5, order 1). Doc only. Author and builder:
 Nyx. Reviewers: Muse, Duet. SPEC rows land in the implementation PR, not here
-([Proposed SPEC rows](#proposed-spec-rows) lists them). Its merge triggers the
-Scope check (#438).
+([Proposed SPEC rows](#proposed-spec-rows) lists them). This note's merge does
+not trigger the Scope check (#438): its trigger on record is the #402
+implementation PR's merge (EC1 on #437, SPEC rows in the same PR) or Wed Dec 16,
+whichever comes first.
 
 Vaultwarden facts below are cited from the source at tag
 [`1.37.5`](https://github.com/dani-garcia/vaultwarden/tree/1.37.5) (released
@@ -192,9 +194,11 @@ key (`GET /api/users/<id>/public-key` is open to any logged-in user,
 and B's sync profile lists org A (`organizations` = confirmed memberships,
 [user.rs L290](https://github.com/dani-garcia/vaultwarden/blob/1.37.5/src/db/models/user.rs#L290)).
 B's broker then locks with `scope_widened`. **That is availability only.** A
-learns nothing of B's, because B never wraps a key to A. That B's lock fires on
-a live instance this way is **unverified** (reasoned from REQ-CRY-008 and the
-profile shape, not run). The `SingleOrg` policy does not prevent it: it
+learns nothing of B's, because B never wraps a key to A. The lock itself is
+implemented and E2E-tested: REQ-CRY-008's check reruns on every sync, and a
+second org appearing while unlocked locks with audit `scope_widened`. What is
+**unverified** is only that Vaultwarden's owner-invite auto-accept produces that
+profile on a live instance (reasoned from the profile shape, not run). The `SingleOrg` policy does not prevent it: it
 exempts Owners and Admins and checks only memberships typed below Admin
 ([org_policy.rs L321–352](https://github.com/dani-garcia/vaultwarden/blob/1.37.5/src/db/models/org_policy.rs#L321)).
 Recovery: **[CL]** `POST /api/organizations/<org A>/leave` as B
@@ -210,7 +214,8 @@ runbook from §4 (ntfy) on.
 0. **[OP] Preflight.** Log in to `/admin`. Read `GET /admin/diagnostics/config`
    and refuse to provision unless the booleans in the table above hold
    (`signups_allowed`, `invitations_allowed`, `disable_admin_token`,
-   `emergency_access_allowed`, `password_hints_allowed`, `mail_enabled`, and a
+   `emergency_access_allowed`, `password_hints_allowed`, `mail_enabled`
+   (expected `false` under the SMTP-off proposal, open question 1), and a
    whitelist that is empty). That the masked support JSON carries those fields
    unmasked is **unverified** (`privacy_mask` applies to strings; the field
    list was not read). Refuse a plain-text admin token by its shape, on the
@@ -463,8 +468,9 @@ Not covered by "never decryption", stated so nobody over-reads it:
    races).
 4. **Backup retention R** and whether per-tenant restore is promised to
    customers or is best effort.
-5. **Where the shared instance runs** and how `/admin` is gated (tailnet ACL
-   or Access). Is kharon-407 (#428) the instance for the #440 live run?
+5. **Where the production shared instance runs** and how its `/admin` is
+   gated (tailnet ACL or Access). The #440 live run's instance is settled on
+   record (#440 and the Groom's assumption 2: kharon-407, stood up for the run).
 6. **Dedicated instance**: on request only, or a paid tier.
 7. **Web-vault exposure**: recommend that customers add logins from a native
    client or `bw`, or accept the web vault as is.
@@ -485,7 +491,7 @@ assume a new area `PRV`, added to the area list in SPEC's header.
 | ID | Requirement | AC (sketch) |
 |---|---|---|
 | REQ-PRV-001 | The admin token is held only by operator tooling. No broker artifact contains it, and `/admin` is unreachable from broker hosts. | `cargo tree -p kharond` excludes the operator crate. The provisioning E2E with a canary token finds 0 hits in broker logs, config and image. A broker-host request to `/admin` is refused at the proxy; an operator-network request gets the login page. |
-| REQ-PRV-002 | The operator tool refuses to provision against an instance whose effective config allows signups, has a domain whitelist, allows invitations, disables the admin token, or allows emergency access. | Table of bad configs, each refused with a named error. |
+| REQ-PRV-002 | The operator tool refuses to provision against an instance whose effective config allows signups, has a domain whitelist, allows invitations, disables the admin token, allows emergency access, allows password hints, or has mail enabled while SMTP-off is the chosen mode. | Table of bad configs, each refused with a named error. |
 | REQ-PRV-003 | The tenant address has ≥ 128 bits of randomness. An invite unregistered after 24 h is deleted. | Address generator test. A fixture invite older than the bound is removed by reconcile, and the `Invitation` is gone. |
 | REQ-PRV-004 | The CLI registers the account, creates the org with its key wrapped only to the public key generated in the same run, mints the personal API key, and never sends or stores the master password or master key. | E2E against a Vaultwarden fixture, then `kharon doctor` passes. A capture of the CLI's requests holds the auth hash, never the password or master key. `bw` and kharond decrypt a known item. A test proves step 5 never calls `GET /users/<id>/public-key`. |
 | REQ-PRV-005 | A failed registration aborts before any login. | Squatted-address fixture → `tenant_address_taken`, and 0 later requests. |

@@ -6,11 +6,15 @@ name: release
 #
 # Major versions (the new major is greater than the current tag's, including
 # 0.x → 1.0.0) run the release-major job, which uses the release-major
-# environment. Lothrop must create that environment in repo settings
-# (Settings → Environments) with himself as a required reviewer, restricted
-# to the master branch. This workflow does not create environments, change
-# repo settings, or touch secrets. Nobody should cut a release by hand or
-# push a tag from a laptop.
+# environment (required reviewer: Lothrop; deployments restricted to
+# master). The job's first step re-reads that environment and fails unless
+# it still lists required reviewers: if the environment were ever deleted,
+# GitHub would recreate it unprotected the next time a job named it. This
+# workflow does not create environments, change repo settings, or touch
+# secrets. Nobody should cut a release by hand or push a tag from a laptop.
+#
+# Third-party actions are pinned to commit SHAs (the version is in the
+# trailing comment), since the publish jobs push tags and mint OIDC tokens.
 #
 # Artifacts match existing kharon releases: an annotated vX.Y.Z tag and a
 # GitHub release. Workspace crates stay at 0.0.0 / publish = false. The
@@ -42,7 +46,7 @@ jobs:
       is_major: ${{ steps.plan.outputs.is_major }}
       headline: ${{ steps.plan.outputs.headline }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Fetch tags
@@ -65,7 +69,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - uses: ./.github/actions/publish-release
@@ -84,11 +88,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      # actions: read is for the environment read in the guard below.
+      actions: read
       contents: write
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v7
+      # Fail closed: any API error, a missing environment, or no reviewers
+      # stops the job before anything is checked out or published.
+      - name: Require reviewers on release-major
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          n=$(gh api "repos/$REPO/environments/release-major" \
+            --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length')
+          if [ "$n" -lt 1 ]; then
+            echo "::error::release-major has no required reviewers; refusing to publish a major release." >&2
+            exit 1
+          fi
+          echo "release-major lists $n required reviewer(s)."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - uses: ./.github/actions/publish-release

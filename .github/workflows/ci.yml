@@ -42,8 +42,8 @@ jobs:
           fi
           echo "no Chrome/Chromium binary for the real-browser tests" >&2
           exit 1
-      - name: shellcheck deploy/checks
-        run: shellcheck --severity=warning deploy/checks/*.sh
+      - name: shellcheck deploy/checks and scripts
+        run: shellcheck --severity=warning deploy/checks/*.sh scripts/*.sh
       - uses: dtolnay/rust-toolchain@stable
         with: { components: "rustfmt, clippy" }
       - uses: EmbarkStudios/cargo-deny-action@v2

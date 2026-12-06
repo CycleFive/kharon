@@ -48,6 +48,18 @@ GitHub Apps can't be requested reviewers: the API and the PR sidebar accept only
 - Changes to `SPEC.md` need approving reviews from both non-author agents.
 - The reviewer removes their `review:<agent>` label when they submit their review.
 
+## Releases
+
+Releases are annotated tags (`vX.Y.Z`) and a GitHub release. Workspace crates stay at `0.0.0` and `publish = false`. An agent opens a release PR titled `chore(release): vX.Y.Z` that:
+
+1. Sets [`VERSION`](VERSION) to `X.Y.Z` (no `v` prefix).
+2. Adds a `## vX.Y.Z` section at the top of [`CHANGELOG.md`](CHANGELOG.md).
+3. Updates the latest-release line and the table in [`docs/roadmap.md`](docs/roadmap.md).
+
+The PR merges under the usual rule (two non-author approvals, green CI). On merge, the `release` workflow tags the merge commit, attaches an attested source archive (`kharon-vX.Y.Z.tar.gz`), and publishes the GitHub release from that changelog section. Nobody cuts a release by hand.
+
+A major version (the new major is greater than the current tag's, including `0.x` → `1.0.0`) waits on the `release-major` environment, which requires Lothrop's approval. Patch and minor releases, including `0.x`, go out on merge. Live deploys stay out of this workflow.
+
 ## Spec changes and disputes
 
 - Spec changes go by PR to `SPEC.md` only, titled `docs(spec): …`, and must keep REQ IDs stable (add new IDs; never renumber).

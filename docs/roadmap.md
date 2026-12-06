@@ -1,6 +1,6 @@
 # Roadmap
 
-Status: updated 2026-12-04. kharon ships on rolling releases. The
+Status: updated 2026-12-06. kharon ships on rolling releases. The
 latest release is
 [v0.7.0](https://github.com/CycleFive/kharon/releases/tag/v0.7.0)
 (teach mode cleared for real sites). OpenClaw and Hermes have been
@@ -29,9 +29,13 @@ together in v0.4.0.
 - **Releases are cut when user-visible work lands.** A minor version
   ships whatever has merged and passed its gate since the last one. It
   is cut when master is green and at least one user-visible change
-  has landed, any number of times per milestone, as an annotated tag
-  and a GitHub release published by the `cycle-five` identity. The
-  release notes list what shipped and the supported platforms.
+  has landed, any number of times per milestone. An agent opens a
+  release PR (`VERSION`, `CHANGELOG.md`, and the latest-release line
+  in this file); on merge, CI creates the annotated tag and publishes
+  the GitHub release with build provenance attestation. Major versions
+  wait for Lothrop's approval on the `release-major` environment. See
+  [`CONTRIBUTING.md`](../CONTRIBUTING.md#releases). The release notes
+  list what shipped and the supported platforms.
 - **Platforms are tracked by label and tracking issue, not by
   version.** Each one gets a `platform:<name>` label and a `tracking:
   <platform> support` issue. A platform counts as supported in a

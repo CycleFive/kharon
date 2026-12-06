@@ -1,0 +1,34 @@
+name: publish-release
+description: >
+  Build the source archive, attest it, and publish the annotated tag
+  and GitHub release. Used by both the ordinary and major release jobs
+  so their steps stay identical.
+inputs:
+  version:
+    description: X.Y.Z with no v prefix
+    required: true
+  headline:
+    description: Annotated-tag headline, from the changelog section
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Fetch tags
+      shell: bash
+      run: git fetch --tags --force origin
+    - name: Build source archive
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: scripts/release.sh archive
+    - name: Attest source archive
+      uses: actions/attest-build-provenance@v4
+      with:
+        subject-path: kharon-v${{ inputs.version }}.tar.gz
+    - name: Publish tag and GitHub release
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        HEADLINE: ${{ inputs.headline }}
+        GH_TOKEN: ${{ github.token }}
+      run: scripts/release.sh publish

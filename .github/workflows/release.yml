@@ -1,0 +1,97 @@
+name: release
+# Cut a source release when a release PR merges to master.
+# A release PR bumps VERSION (X.Y.Z, no "v") and adds a ## vX.Y.Z section
+# to CHANGELOG.md. Merging this workflow PR itself is a no-op: VERSION
+# matches the existing v0.7.0 tag.
+#
+# Major versions (the new major is greater than the current tag's, including
+# 0.x → 1.0.0) run the release-major job, which uses the release-major
+# environment. Lothrop must create that environment in repo settings
+# (Settings → Environments) with himself as a required reviewer, restricted
+# to the master branch. This workflow does not create environments, change
+# repo settings, or touch secrets. Nobody should cut a release by hand or
+# push a tag from a laptop.
+#
+# Artifacts match existing kharon releases: an annotated vX.Y.Z tag and a
+# GitHub release. Workspace crates stay at 0.0.0 / publish = false. The
+# image workflow is CI-only and is not published here. The one addition is
+# an attested source archive (kharon-vX.Y.Z.tar.gz) so the provenance has
+# a subject; GitHub's automatic source zip/tarball still appears as usual.
+on:
+  push:
+    branches: [master]
+  pull_request:
+    paths:
+      - VERSION
+      - CHANGELOG.md
+      - .github/workflows/release.yml
+      - .github/actions/publish-release/**
+      - scripts/release.sh
+permissions: { contents: read }
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_release: ${{ steps.plan.outputs.should_release }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      is_major: ${{ steps.plan.outputs.is_major }}
+      headline: ${{ steps.plan.outputs.headline }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Fetch tags
+        run: git fetch --tags --force origin
+      - name: Plan release
+        id: plan
+        run: scripts/release.sh plan
+
+  release:
+    needs: plan
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/master' &&
+      needs.plan.outputs.should_release == 'true' &&
+      needs.plan.outputs.is_major != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/publish-release
+        with:
+          version: ${{ needs.plan.outputs.version }}
+          headline: ${{ needs.plan.outputs.headline }}
+
+  release-major:
+    needs: plan
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/master' &&
+      needs.plan.outputs.should_release == 'true' &&
+      needs.plan.outputs.is_major == 'true'
+    environment: release-major
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/publish-release
+        with:
+          version: ${{ needs.plan.outputs.version }}
+          headline: ${{ needs.plan.outputs.headline }}

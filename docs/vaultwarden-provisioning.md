@@ -29,7 +29,8 @@ we run. The operator creates the tenant's account without public signups.
 The tenant's own client creates the organization and collection with keys
 only it holds, and mints the personal API key that `kharon setup` installs.
 After that the managed runbook continues unchanged from
-[§5 `kharon setup`](managed-deploy-runbook.md#5-kharon-setup).
+[§4 (ntfy)](managed-deploy-runbook.md#4-ntfy), which must run before the
+first start, then §5 `kharon setup`.
 
 Bitwarden cloud stays on the guided path (#401). This note is only for a
 Vaultwarden we operate.
@@ -180,8 +181,10 @@ mailbox-free and the customer's real email off the instance:
    domain>` on an operator domain. It is handed to the customer out of band,
    like the API key today, and is not otherwise published.
 2. The **[CL]** registration runs right after the invite, and the operator
-   tool deletes any invited-but-unregistered user after a bound (proposed
-   24 h; `POST /admin/users/<id>/delete` also deletes the `Invitation`).
+   tool's **invite-expiry job** (step 9) deletes any invited-but-unregistered
+   user after a bound (proposed 24 h; `POST /admin/users/<id>/delete` also
+   deletes the `Invitation`). This is the only automatic delete in the
+   design; reconcile (step 8) never deletes.
 3. A registration that fails ("Registration not allowed or user already
    exists") aborts provisioning before any login. The client never uses an
    account it did not just register.
@@ -208,8 +211,8 @@ a single membership.
 
 ## Provisioning sequence
 
-Shared instance, SMTP off. Steps 1–6 are new. Steps after 8 are the managed
-runbook from §4 (ntfy) on.
+Shared instance, SMTP off. Steps 1–6 and 9 are new. After step 8 the managed
+runbook continues from §4 (ntfy) on.
 
 0. **[OP] Preflight.** Log in to `/admin`. Read `GET /admin/diagnostics/config`
    and refuse to provision unless the booleans in the table above hold
@@ -229,7 +232,9 @@ runbook from §4 (ntfy) on.
    prints it once (REQ-DEP-007, unchanged). In the same process, with the
    lowercased address as salt:
    - master key with Argon2id at kharon's defaults (m = 64 MiB, t = 3, p = 4;
-     §3.1), stretched key via HKDF, auth hash = PBKDF2(master key, password, 1);
+     §3.1), stretched key via HKDF, auth hash = PBKDF2-HMAC-SHA256 with the master key as the
+     password input, the master password as the salt, 1 iteration (Bitwarden's
+     order);
    - user key: 64 random bytes, wrapped under the stretched key (type 2);
    - RSA-2048 keypair; private key as PKCS#8, type 2 under the user key;
      public key as SPKI DER, base64.
@@ -271,9 +276,18 @@ runbook from §4 (ntfy) on.
    every user is in the ledger, and every tenant has one confirmed org. Run on
    a timer, not only at provisioning. Any mismatch is a page to the operator
    (`unknown_user`, `tenant_foreign_org`, `invite_stale`), never an automatic
-   delete.
+   delete. `invite_stale` means an invite the expiry job (step 9) should have
+   removed and did not: still unregistered one timer period past the bound.
+9. **[OP] Invite expiry.** A separate job on the same timer, run before
+   reconcile. It deletes a user only when all three hold: the ledger records
+   the user as invited and not yet registered, `invited_at` is older than the
+   bound (24 h), and the instance shows the account never completed
+   registration (which admin field shows this is **unverified**; the builder
+   pins it from source). It never deletes a user missing from the ledger
+   (that is `unknown_user`, paged by reconcile) or one that registered. Each
+   delete closes the ledger entry and is logged as `invite_expired`.
 
-Then the managed runbook from [§5](managed-deploy-runbook.md#5-kharon-setup)
+Then the managed runbook from [§4 (ntfy)](managed-deploy-runbook.md#4-ntfy)
 (setup takes the API-key file and the address; the IDs are discovered).
 Steps 2–6 are one CLI subcommand; the name (`kharon provision`, or a flag on
 `setup`) is the builder's call. It runs where `kharon init` runs, because the
@@ -492,10 +506,10 @@ assume a new area `PRV`, added to the area list in SPEC's header.
 |---|---|---|
 | REQ-PRV-001 | The admin token is held only by operator tooling. No broker artifact contains it, and `/admin` is unreachable from broker hosts. | `cargo tree -p kharond` excludes the operator crate. The provisioning E2E with a canary token finds 0 hits in broker logs, config and image. A broker-host request to `/admin` is refused at the proxy; an operator-network request gets the login page. |
 | REQ-PRV-002 | The operator tool refuses to provision against an instance whose effective config allows signups, has a domain whitelist, allows invitations, disables the admin token, allows emergency access, allows password hints, or has mail enabled while SMTP-off is the chosen mode. | Table of bad configs, each refused with a named error. |
-| REQ-PRV-003 | The tenant address has ≥ 128 bits of randomness. An invite unregistered after 24 h is deleted. | Address generator test. A fixture invite older than the bound is removed by reconcile, and the `Invitation` is gone. |
+| REQ-PRV-003 | The tenant address has ≥ 128 bits of randomness. An invite unregistered after 24 h is deleted by the invite-expiry job (step 9), the only automatic delete. | Address generator test. A fixture invite older than the bound is removed by the expiry job, and the `Invitation` is gone. A registered user and a user missing from the ledger, both older than the bound, are not deleted. |
 | REQ-PRV-004 | The CLI registers the account, creates the org with its key wrapped only to the public key generated in the same run, mints the personal API key, and never sends or stores the master password or master key. | E2E against a Vaultwarden fixture, then `kharon doctor` passes. A capture of the CLI's requests holds the auth hash, never the password or master key. `bw` and kharond decrypt a known item. A test proves step 5 never calls `GET /users/<id>/public-key`. |
 | REQ-PRV-005 | A failed registration aborts before any login. | Squatted-address fixture → `tenant_address_taken`, and 0 later requests. |
-| REQ-PRV-006 | Reconcile flags unknown users, tenants with other than one confirmed org, and stale invites, without deleting. | Fixtures for each → `unknown_user`, `tenant_foreign_org`, `invite_stale`. The user count is unchanged after reconcile. |
+| REQ-PRV-006 | Reconcile flags unknown users, tenants with other than one confirmed org, and stale invites (ones the expiry job of REQ-PRV-003 missed), without deleting. | Fixtures for each → `unknown_user`, `tenant_foreign_org`, `invite_stale`. The user count is unchanged after reconcile; only the expiry job deletes. |
 | REQ-PRV-007 | Tenant deletion runs disable → org delete → user delete → 404 check, and is idempotent. | E2E: a second run is a no-op. The broker's next login is refused after step 1. |
 | REQ-PRV-008 | Instance backups are encrypted to an operator key, and per-tenant restore is tested. | Restore one tenant from a snapshot into a live fixture: its broker unlocks with the same `list`, and another tenant's rows are byte-identical before and after. |
 | REQ-PRV-009 | The CLI's encrypt and keygen code is not linked into kharond. | `cargo tree -p kharond` excludes the crate. A symbol check on the kharond binary finds no RSA keygen. |

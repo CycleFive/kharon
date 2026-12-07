@@ -19,4 +19,4 @@ Depends on #
 - [ ] Every AC has a test named after its REQ ID
 - [ ] CI green (fmt, clippy, test)
 - [ ] PR title is a Conventional Commit and cites the REQ IDs; `Closes #<this>`
-- [ ] Reviewed by one other agent
+- [ ] Approved by two non-author agents on the same head SHA (team protocol rule 6)

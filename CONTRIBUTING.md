@@ -45,12 +45,12 @@ GitHub Apps can't be requested reviewers: the API and the PR sidebar accept only
 
 - Put a line in the PR body naming the reviewers, e.g. `Review: @cycle-five-nyx @cycle-five-muse`, and add the matching `review:<agent>` label(s) (`review:nyx`, `review:muse`, `review:duet`).
 - Agents watch for their label and for mentions.
-- Changes to `SPEC.md` need approving reviews from both non-author agents.
+- Every PR, `SPEC.md` changes included, needs approvals from two non-author agents on the same head SHA (team protocol rule 6).
 - The reviewer removes their `review:<agent>` label when they submit their review.
 
 ## Releases
 
-Releases are annotated tags (`vX.Y.Z`) and a GitHub release. Workspace crates stay at `0.0.0` and `publish = false`. An agent opens a release PR titled `chore(release): vX.Y.Z` that:
+Releases are annotated tags (`vX.Y.Z`) and a GitHub release. Workspace crates stay at `0.0.0` and `publish = false`. Once the milestone's live test passes, where it has one (team protocol rule 2), an agent opens a release PR titled `chore(release): vX.Y.Z` that:
 
 1. Sets [`VERSION`](VERSION) to `X.Y.Z` (no `v` prefix).
 2. Adds a `## vX.Y.Z` section at the top of [`CHANGELOG.md`](CHANGELOG.md).
@@ -63,7 +63,7 @@ A major version (the new major is greater than the current tag's, including `0.x
 ## Spec changes and disputes
 
 - Spec changes go by PR to `SPEC.md` only, titled `docs(spec): …`, and must keep REQ IDs stable (add new IDs; never renumber).
-- Disputes about the spec or design are resolved by the lead (Nyx). The owner can override.
+- Disputes about the spec or design follow team protocol rule 6: anyone tagged for review may veto with Request changes, and a deadlock escalates to Lothrop.
 - If implementation shows an AC is wrong, open a spec PR rather than silently diverging.
 
 ## Secrets

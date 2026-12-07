@@ -14,4 +14,4 @@ Review: @cycle-five-
 - [ ] Branch is `<agent>/<issue#>-slug`
 - [ ] CI green
 - [ ] No secrets, canaries only
-- [ ] Review requested: `Review: @cycle-five-<agent>` line above plus matching `review:<agent>` label(s) (both non-author agents for SPEC.md)
+- [ ] Review requested: `Review: @cycle-five-<agent>` line above plus matching `review:<agent>` label(s) (two non-author agents; team protocol rule 6)

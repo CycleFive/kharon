@@ -10,7 +10,7 @@ body:
         Put this issue in the milestone it closes. After opening it, apply one assignment label: `assigned:nyx`, `assigned:muse`, or `assigned:duet`.
         A label counts only when a collaborator with triage access or higher applied it.
         Once the Scope check closes, you route any issue in the milestone that has no owner and run the stall check whenever milestone activity is triaged (see Owners in `docs/milestone-chores.md`).
-        Releases run on their own train, which cuts a version whenever master is green and something user-visible has landed, so Close-out doesn't cut one. Never force-push.
+        Releases run on their own train: an agent opens a release PR when something user-visible has landed and the milestone's live test passes where it has one, and CI cuts the version on merge. Close-out doesn't cut one. Never force-push.
   - type: input
     id: milestone
     attributes:

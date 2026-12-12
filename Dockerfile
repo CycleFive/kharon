@@ -24,6 +24,8 @@ COPY . .
 # checks fail the build on any dynamic dependency: distroless/static
 # has no libc to load.
 ENV CARGO_PROFILE_RELEASE_STRIP=symbols
+# kharon-operator is a separate binary and stays out of this image
+# (REQ-PRV-001). Do not add `-p kharon-operator` here.
 RUN cargo build --release --locked -p kharond -p kharon-cli \
  && mkdir -p /out/data \
  && cp target/release/kharond target/release/kharon /out/ \

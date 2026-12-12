@@ -53,6 +53,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 mod doctor;
+mod provision;
 mod setup;
 
 /// The owner socket of a daemon with the SPEC §9 default
@@ -157,6 +158,10 @@ enum Command {
     /// Generate the kharon account's master password (REQ-DEP-007)
     /// and print it once to the terminal.
     Init,
+    /// Register a service-hosted Vaultwarden tenant on this machine
+    /// (REQ-PRV-004): keys stay here, the master password is printed
+    /// once to the terminal, and the personal API key is written at 0600.
+    Provision(provision::ProvisionArgs),
     /// Mint an agent bearer token (REQ-API-003). Offline: the daemon
     /// is not contacted, and no `token_create` audit entry is written.
     #[command(subcommand)]
@@ -1171,6 +1176,7 @@ fn owner_command(command: &Command) -> ExitCode {
         Command::Panic { socket } => (socket, Zeroizing::new("{\"op\":\"panic\"}".to_owned())),
         Command::Audit(_)
         | Command::Init
+        | Command::Provision(_)
         | Command::Setup(_)
         | Command::Doctor(_)
         | Command::Token(_)
@@ -1295,7 +1301,7 @@ const BASE32: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 /// RNG, base32 (5 bits a character, so 32 characters with no
 /// padding), in hyphen-separated groups of four. Every buffer that
 /// holds it zeroizes on drop.
-fn generate_master_password() -> Result<Zeroizing<String>, String> {
+pub(crate) fn generate_master_password() -> Result<Zeroizing<String>, String> {
     let mut bytes = Zeroizing::new([0u8; MASTER_PASSWORD_BYTES]);
     let mut filled = 0;
     while filled < MASTER_PASSWORD_BYTES {
@@ -1486,6 +1492,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Init => init_command(),
+        Command::Provision(args) => provision::command(&args),
         Command::Setup(answers) => setup::command(*answers),
         Command::Doctor(args) => doctor::command(&args),
         Command::Token(TokenCommand::Mint { agent_id }) => mint_token_command(&agent_id),

@@ -86,6 +86,76 @@ the gateway's.
    what the account can see. The master password is never handed
    over.
 
+### Service-hosted Vaultwarden
+
+When the vault is a Vaultwarden we operate, step 4 is not the web
+vault. It is `kharon provision` on the customer's machine. The design
+is [Operator provisioning](vaultwarden-provisioning.md). Bitwarden
+cloud stays on the guided path above.
+
+The operator tool is `kharon-operator`. It is not in the broker image
+and it is not part of kharond. The admin token is a mode-0600 file
+passed with `--admin-token-file`. It is not a config key, not a
+command argument, and not written to the ledger.
+
+Assumptions, until Lothrop decides otherwise: SMTP is off; steps 2–6
+of the design run on the customer's machine (`kharon provision`);
+`ORG_CREATION_USERS` is empty, which means every account may create an
+organization; backup retention defaults to 90 days
+(`backup_retention` in the operator config); a dedicated instance is
+the same tool pointed at another server URL, not a separate code path.
+
+Operator config (no token in this file):
+
+```toml
+server = "https://vault.example"
+tenant_domain = "tenants.example"
+ledger = "/var/lib/kharon-operator/ledger.json"
+# invite_bound = "24h"       # unregistered invites older than this may be deleted
+# timer_period = "1h"        # reconcile calls an invite stale one period past the bound
+# backup_retention = "90d"   # how long a snapshot is kept; the tool does not take one
+```
+
+Order, on the operator host:
+
+1. `kharon-operator --config operator.toml --admin-token-file ./admin.token preflight`
+   Refuses signups, a domain whitelist, invitations, a disabled admin
+   token, emergency access, password hints, and mail. It also refuses
+   a plain-text admin token: a successful login renders the settings
+   page, and that page's `admin_token` field must start with
+   `$argon2id`. Diagnostics masks the token as `***`, so the page is
+   the check.
+2. `… invite` mints `k-<26 base32 chars>@<tenant_domain>`, invites it,
+   and appends the ledger. Hand the address to the customer out of band.
+3. The customer runs `kharon provision --server <url> --email <address> --api-key-out ./api-key.json`.
+   The password is printed once, on that terminal. The API key file
+   is mode 0600. They then add logins in the web vault (step 7 of the
+   design) and hand the key file and the address back (step 5 above).
+4. `… timer` runs invite expiry, then reconcile. Expiry is the only
+   automatic delete: an invite still unregistered after `invite_bound`
+   (default 24h) whose account never finished registration (`_status`
+   1). Reconcile only pages: `unknown_user`, `tenant_foreign_org`,
+   `invite_stale`, `tenant_disabled`.
+5. `… delete-tenant --address <address>` disables the user, deletes
+   the organization, deletes the user, and checks the address is gone.
+   A second run is a no-op. Ciphertext stays in snapshots until
+   `backup_retention` expires. Say that retention in the customer terms.
+
+`/admin` is reachable only from the operator network. The proxy is
+that gate; Vaultwarden itself checks only the admin cookie. From a
+broker host, `/admin` must be refused.
+
+Backups (REQ-PRV-008) are of the whole instance, encrypted to an
+operator key, kept off the instance host, for `backup_retention`.
+Per-tenant restore is a procedure, not a command in this tool: restore
+a snapshot into a scratch instance and copy that tenant's rows. The
+exact table set is still unread from the 1.37.5 migrations, and there
+is no automated restore test yet. That test is a follow-up to this
+work.
+
+Then continue at [§4 (ntfy)](#4-ntfy). `kharon setup` takes the API-key
+file and the address.
+
 ## 4. ntfy
 
 6. **Required. Set up the ntfy topic before the first start** (operator,

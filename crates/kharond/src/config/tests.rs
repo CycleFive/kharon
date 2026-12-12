@@ -826,6 +826,30 @@ fn req_aud_002_checkpoint_ntfy_url_must_be_http() {
 }
 
 #[test]
+fn req_prv_001_admin_token_shaped_keys_are_unknown_fields() {
+    // Every raw config struct already has `deny_unknown_fields`, so an
+    // admin-token key never becomes a config value. The error is the
+    // existing parse refusal; it must not echo the value.
+    let canary = "canary-admin-token-value";
+    for snippet in [
+        format!("\nadmin_token = \"{canary}\"\n"),
+        format!("\nvw_admin_token = \"{canary}\"\n"),
+    ] {
+        let err = Config::from_toml_str(&format!("{}{snippet}", spec_example())).unwrap_err();
+        assert_eq!(err.code(), "parse");
+        assert!(!err.to_string().contains(canary), "{err}");
+    }
+    let nested = spec_example().replacen(
+        "[bitwarden]\n",
+        &format!("[bitwarden]\nadmin_token = \"{canary}\"\n"),
+        1,
+    );
+    let err = Config::from_toml_str(&nested).unwrap_err();
+    assert_eq!(err.code(), "parse");
+    assert!(!err.to_string().contains(canary), "{err}");
+}
+
+#[test]
 fn req_aud_002_checkpoint_ntfy_refuses_unknown_and_secret_keys() {
     let unknown =
         r#"checkpoint_ntfy = { url = "https://ntfy.example.net", topic = "kharon-cp", bogus = 1 }"#;

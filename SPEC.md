@@ -4,7 +4,7 @@ Status: draft, 2026-10-30. Repo: `CycleFive/kharon`. Name decided: kharon. Langu
 
 kharon is a broker that runs on owner-controlled hardware, in front of a Bitwarden account it does not own: the owner's Bitwarden cloud Password Manager, or a self-hosted Vaultwarden. It decrypts a dedicated Bitwarden collection client-side and fills credentials into a browser tab over CDP. Agents get metadata and fill status. They never get plaintext.
 
-Requirement IDs are `REQ-<AREA>-NNN`. Each has one testable acceptance criterion (AC). Areas: GOAL, CRY, EXP, ARCH, API, APR, ORG, AUD, RL, REV, MEM, DEP.
+Requirement IDs are `REQ-<AREA>-NNN`. Each has one testable acceptance criterion (AC). Areas: GOAL, CRY, EXP, ARCH, API, APR, ORG, AUD, RL, REV, MEM, DEP, PRV.
 
 ## 1. Goals and non-goals
 
@@ -17,9 +17,9 @@ Goals
 Non-goals
 - N1. Protecting a secret after it lands in a DOM field from code running in that page or from an actor holding full CDP/JS on that tab (§2.4).
 - N2. Running inside Vaultwarden or patching its server code.
-- N3. Writing to the vault: creating, editing, or rotating items. v1 is read-only.
+- N3. Writing to the vault: creating, editing, or rotating items. v1 is read-only. The provisioning CLI (REQ-PRV, §9.1) creates an account, an organization and collections, never items. kharond stays read-only.
 - N4. Passkeys/WebAuthn assertions, SSH keys, and card or identity autofill in v1 (OQ-6).
-- N5. Multi-owner or multi-tenant operation.
+- N5. Multi-owner or multi-tenant operation. Multi-tenancy, where offered, lives in a service-hosted Vaultwarden and the operator tooling (§9.1), never in kharond: one broker, one account, one org (REQ-CRY-008).
 
 | ID | Requirement | AC |
 |---|---|---|
@@ -41,6 +41,7 @@ Non-goals
 | Vaultwarden server | Honest-but-curious about ciphertext (Bitwarden's model). May serve stale or malicious ciphertext or org keys. | Sees ciphertext, the master-password hash, and API key use. Never sees plaintext. |
 | Broker host (owner hardware) | Trusted | Holds decrypted keys in RAM. |
 | Operator (managed deploy) | Trusted exactly as the broker host is | Has root on the box, the owner socket, the config and the edge dashboard. Can mint an enrollment code (short-lived and single-use, printed on their terminal; whoever holds it for its 120 s can register a passkey), approve, deny and panic over the CLI, change the config, and read process memory after an unlock. The passkey and Access do not constrain them. The master password is never stored. It stays the customer's only if the customer ran `kharon init` themselves (it prints the password on the terminal that runs it). Even then the Operator can capture it at any unlock: on the web by altering the page at the edge (§2.4), on the CLI from the terminal it is typed into. Approve, deny and revoke over the CLI are audited as channel `cli`. Minting an enrollment code, storing a passkey, listing passkeys and removing one are audited (`passkey_enroll_code`, `passkey_enrolled`, `passkey_listed`, `passkey_removed`; #249, #258). Storing a passkey is channel `web_ui`, so an Operator-enrolled passkey acts as `web_ui`, like the owner. Listing and removing from the CLI are channel `cli`; from the signed-in page, `web_ui`. As root the Operator can rewrite the local audit log; that shows only against the off-host checkpoints (REQ-AUD-002), and only if the customer holds that stream. |
+| Vaultwarden admin (operator tooling with the admin token) | Trusted for availability and integrity of every tenant on that instance, not for decryption | Holds the admin token, only in operator tooling, never on a broker (REQ-PRV-001). Can disable or delete any user, delete any org, end sessions, invite arbitrary addresses, and rewrite instance config. Reads each tenant's email, wrapped user key and wrapped private key. That is offline-attack material only, and infeasible against a password of at least 128 bits (REQ-DEP-007). Has no route to an org key or to plaintext. A leaked token or a Vaultwarden bug reaches every tenant on a shared instance for availability and integrity, not decryption. |
 | Owner | Trusted | Unlocks and approves. Holds the master password of the kharon Bitwarden account. |
 | Web origin being filled | Untrusted for everything except receiving its own credential | Can redirect, iframe, and race navigations. |
 
@@ -558,6 +559,22 @@ Compatibility: v1 uses only the endpoints official clients use: `/identity/accou
 | REQ-DEP-007 | The kharon account master password is generated with ≥ 128 bits of entropy and stored by the owner outside the kharon org. The API-key file plus server access reduces to an offline attack on it. | Guide documents it. `kharon init` generates the password and prints it once to the tty. |
 | REQ-DEP-008 | `api_key_file` should be owned by kharond's effective uid with mode 0400 or 0600. Startup fails (exit 78, `EX_CONFIG`) if it is not a regular file or is group- or world-writable. If it is group- or world-readable or owned by another uid, kharond logs a warning and continues; this accommodates Docker secrets mounted 0444 inside a single-purpose container. | Tempfile tests: 0600/0400 → ok; 0444 → warning; 0620/0602 → exit 78 `api_key_file`; directory → exit 78; foreign owner → warning. |
 | REQ-DEP-005 | Agent-host guide covers both transport classes: Chromium as `browser` user, `ptrace_scope=1`, password manager disabled; **(A)** WireGuard peer + cdp-relay, or **(B)** agent-connector install (outbound TLS dial to broker, no `wg0`, no UDP 51820 listen). | The doc exists. Path (A) snippet tested in a VM (existing). Path (B) snippet tested in CI or a VM with no UDP egress. |
+
+### 9.1 Operator provisioning (service-hosted Vaultwarden)
+
+A Vaultwarden this project operates: one shared instance, signups off, invitations only, one account and one organization per customer. The operator tool (`kharon-operator`) is the only code that calls `/admin`. The customer runs `kharon provision` on their own machine; that command creates the account, the organization and the collection, and mints the personal API key. It never creates a vault item. kharond stays read-only and does not link the operator crate or the keygen crate. The runbook is [Service-hosted Vaultwarden](docs/managed-deploy-runbook.md#service-hosted-vaultwarden).
+
+| ID | Requirement | AC |
+|---|---|---|
+| REQ-PRV-001 | The admin token is held only by operator tooling. No broker artifact contains it, and `/admin` is unreachable from broker hosts. | `cargo tree -p kharond` excludes `kharon-operator` and `kharon-vwkeygen`. A canary admin token is absent from the operator's ledger and from the text of a refusal. kharond's config parser rejects `admin_token` and `vw_admin_token` as unknown keys. The broker image build does not pass `-p kharon-operator`. A broker-host request to `/admin` is refused at the proxy; an operator-network request gets the login page. The proxy check is an operator control, not a CI fixture. |
+| REQ-PRV-002 | The operator tool refuses to provision against an instance whose effective config allows signups, has a domain whitelist, allows invitations, disables the admin token, allows emergency access, allows password hints, or has mail enabled (SMTP-off is the chosen mode). It also refuses a plain-text admin token. | A table of bad configs, each refused with a named error: `signups_allowed`, `signups_domains_whitelist`, `invitations_allowed`, `disable_admin_token`, `emergency_access_allowed`, `password_hints_allowed`, `mail_enabled`, `admin_token_plaintext`. |
+| REQ-PRV-003 | The tenant address has at least 128 bits of randomness. An invite that is still unregistered after 24 hours is deleted by the invite-expiry job, and that job is the only automatic delete. | Address generator test: 16 random bytes, 26 base32 characters. A fixture invite older than the bound, still `_status` 1, is removed and the ledger row closed as `invite_expired`. A registered user and a user missing from the ledger, both older than the bound, are not deleted. |
+| REQ-PRV-004 | The CLI registers the account, creates the org with its key wrapped only to the public key generated in the same run, mints the personal API key, and never sends or stores the master password or master key. | Offline: a capture of the registration requests holds the auth hash and not the password or the master key; step 5 never requests `public-key`; the org-key wrap decrypts with the key generated in that run; a known item decrypts with kharond's decrypt path. The API-key file is mode 0600 and does not contain the password. A live Vaultwarden run, then `kharon doctor`, and a `bw` decrypt, are not in default CI (no fixture service on the rust job). |
+| REQ-PRV-005 | A failed registration aborts before any login. | Squatted-address fixture returns `tenant_address_taken` and makes no later request. |
+| REQ-PRV-006 | Reconcile flags unknown users, tenants with other than one confirmed org, and stale invites (ones the expiry job of REQ-PRV-003 missed), without deleting. | Fixtures return `unknown_user`, `tenant_foreign_org`, and `invite_stale`. The user count is unchanged and no delete call is made. |
+| REQ-PRV-007 | Tenant deletion runs disable, then org delete, then user delete, then a 404 check, and is idempotent. | Fixture: the calls are in that order; a second run makes no further disable or delete. |
+| REQ-PRV-008 | Instance backups are encrypted to an operator key, and per-tenant restore is tested. | Backup retention is the operator config key `backup_retention` (default 90 days). The runbook states that backups are encrypted at rest and that per-tenant restore is a procedure. The restore test (one tenant unlocked with the same list, another tenant's rows unchanged) is not in this change. |
+| REQ-PRV-009 | The CLI's encrypt and keygen code is not linked into kharond. | `cargo tree -p kharond` excludes `kharon-vwkeygen`. A symbol check on the kharond binary finds no RSA keygen (`RsaPrivateKey::new`). |
 
 ## 10. Open questions
 

@@ -8,6 +8,12 @@ members = [
     "crates/kharon-agent-connector",
     "crates/kharon-recording",
     "crates/kharon-teach",
+    # Customer-side keygen for `kharon provision` (REQ-PRV-009). Not a
+    # dependency of kharond.
+    "crates/kharon-vwkeygen",
+    # Operator binary (REQ-PRV-001). Not a dependency of kharond, and
+    # not built into the broker image.
+    "crates/kharon-operator",
 ]
 
 # SPEC §8 process hardening: a release build aborts on panic instead of

@@ -436,9 +436,20 @@ fn req_prv_001_token_file_perms_and_broker_tree_excludes_the_operator() {
     let token = read_admin_token(&tight).unwrap();
     assert_eq!(token.as_str(), "canary-admin-token-value");
 
+    // Comments may name the operator crate to say it stays out. The
+    // instructions that build and copy the image must not.
     let dockerfile = include_str!("../../../Dockerfile");
-    assert!(dockerfile.contains("-p kharond -p kharon-cli"));
-    assert!(!dockerfile.contains("kharon-operator"));
+    let instructions: String = dockerfile
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(instructions.contains("-p kharond -p kharon-cli"));
+    assert!(!instructions.contains("kharon-operator"));
+    assert!(!instructions.contains("kharon-vwkeygen"));
     let kharond = include_str!("../../kharond/Cargo.toml");
     assert!(!kharond.contains("kharon-operator"));
     assert!(!kharond.contains("kharon-vwkeygen"));

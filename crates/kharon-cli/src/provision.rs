@@ -85,8 +85,17 @@ pub fn command(args: &ProvisionArgs) -> ExitCode {
         Ok(d) => d,
         Err(e) => {
             eprintln!("kharon: {} ({})", e, e.code());
-            if e.code() == "tenant_address_taken" {
-                eprintln!("kharon: no account was created; discard the password above");
+            match e.code() {
+                "tenant_address_taken" | "registration_failed" => eprintln!(
+                    "kharon: this run did not register the address; discard the password just \
+                     printed. If an earlier run already registered it, that earlier password is \
+                     the account's."
+                ),
+                "keygen" | "cleartext_server" => {}
+                _ => eprintln!(
+                    "kharon: keep the password printed above if registration had already \
+                     succeeded; see the operator runbook for that recovery."
+                ),
             }
             return ExitCode::from(2);
         }
@@ -151,6 +160,30 @@ pub(crate) fn write_api_key(
     Ok(())
 }
 
+/// `https` anywhere, or `http` only for a loopback host. Cleartext to
+/// any other host is refused (#188): the auth hash and the API key
+/// travel on this connection.
+pub(crate) fn normalize_server(server: &str) -> Result<String, ProvisionError> {
+    let server = server.trim().trim_end_matches('/').to_owned();
+    let url = url::Url::parse(&server).map_err(|_| ProvisionError::Transport)?;
+    match url.scheme() {
+        "https" => Ok(server),
+        "http" if host_is_loopback(url.host_str()) => Ok(server),
+        "http" => Err(ProvisionError::CleartextServer),
+        _ => Err(ProvisionError::Transport),
+    }
+}
+
+fn host_is_loopback(host: Option<&str>) -> bool {
+    match host {
+        Some("localhost") => true,
+        Some(host) => host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
+}
+
 struct VaultClient {
     http: reqwest::blocking::Client,
     server: String,
@@ -158,10 +191,7 @@ struct VaultClient {
 
 impl VaultClient {
     fn new(server: &str) -> Result<Self, ProvisionError> {
-        let server = server.trim().trim_end_matches('/').to_owned();
-        if !(server.starts_with("https://") || server.starts_with("http://")) {
-            return Err(ProvisionError::Transport);
-        }
+        let server = normalize_server(server)?;
         let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = rustls::RootCertStore::empty();
         for cert in rustls_native_certs::load_native_certs().certs {
@@ -240,5 +270,23 @@ mod tests {
         let err = write_api_key(&path, "user.x", "y").unwrap_err();
         assert!(err.contains("cannot create"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn req_prv_004_cleartext_server_is_refused_except_loopback() {
+        let err = normalize_server("http://vault.example").unwrap_err();
+        assert_eq!(err.code(), "cleartext_server");
+        assert_eq!(
+            normalize_server("https://vault.example").unwrap(),
+            "https://vault.example"
+        );
+        assert_eq!(
+            normalize_server("http://127.0.0.1:8080").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_server("http://localhost").unwrap(),
+            "http://localhost"
+        );
     }
 }

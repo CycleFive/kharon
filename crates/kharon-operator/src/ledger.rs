@@ -107,12 +107,6 @@ impl Ledger {
         Ok(())
     }
 
-    pub(crate) fn open_by_address(&self, address: &str) -> Option<&Tenant> {
-        self.tenants
-            .iter()
-            .find(|t| t.status.is_open() && t.address == address)
-    }
-
     pub(crate) fn open_by_user(&self, user_id: &str) -> Option<&Tenant> {
         self.tenants
             .iter()

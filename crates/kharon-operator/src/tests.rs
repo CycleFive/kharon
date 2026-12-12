@@ -183,6 +183,16 @@ fn req_prv_001_config_refuses_an_admin_token_key_without_echoing_it() {
     .unwrap();
     assert_eq!(ok.backup_retention, "90d");
     assert_eq!(ok.invite_bound, Duration::from_secs(24 * 60 * 60));
+    let clear = OperatorConfig::parse(
+        "server = \"http://vault.example\"\ntenant_domain = \"tenants.example\"\nledger = \"ledger.json\"\n",
+    )
+    .unwrap_err();
+    assert_eq!(clear.to_string(), "cleartext_server");
+    let loopback = OperatorConfig::parse(
+        "server = \"http://127.0.0.1:8080\"\ntenant_domain = \"tenants.example\"\nledger = \"ledger.json\"\n",
+    )
+    .unwrap();
+    assert_eq!(loopback.server, "http://127.0.0.1:8080");
 }
 
 #[test]
@@ -293,6 +303,45 @@ fn req_prv_003_expiry_deletes_only_a_stale_unregistered_ledger_invite() {
     assert_eq!(ledger.tenants[0].status, TenantStatus::Expired);
     assert_eq!(ledger.tenants[1].status, TenantStatus::Registered);
     assert_eq!(ledger.tenants[2].status, TenantStatus::Invited);
+}
+
+#[test]
+fn req_prv_003_expiry_does_not_delete_a_different_user_at_the_address() {
+    let old = (now() - time::Duration::hours(25))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let mut ledger = Ledger {
+        version: 1,
+        tenants: vec![row(
+            "t-old",
+            "old-user",
+            "k-old@tenants.example",
+            &old,
+            TenantStatus::Invited,
+        )],
+    };
+    let mut mock = Mock {
+        users: vec![lifecycle::user(
+            "new-user",
+            "k-old@tenants.example",
+            STATUS_INVITED,
+            true,
+            &[],
+        )],
+        calls: Vec::new(),
+    };
+    let events = expire_invites(
+        &mut mock,
+        &mut ledger,
+        now(),
+        Duration::from_secs(24 * 60 * 60),
+    )
+    .unwrap();
+    assert!(events.is_empty());
+    assert!(mock.calls.is_empty());
+    assert!(mock.users.iter().any(|u| u.id == "new-user"));
+    assert_eq!(ledger.tenants[0].status, TenantStatus::Invited);
+    assert_eq!(ledger.tenants[0].user_id, "old-user");
 }
 
 #[test]
@@ -418,6 +467,39 @@ fn req_prv_007_delete_is_ordered_and_idempotent() {
     let again = delete_tenant(&mut mock, &mut ledger, "k-u@tenants.example", now()).unwrap();
     assert_eq!(again, DeleteOutcome::AlreadyAbsent);
     assert_eq!(mock.calls.len(), calls);
+}
+
+#[test]
+fn req_prv_007_delete_refuses_a_foreign_org_and_deletes_nothing() {
+    let mut tenant = row(
+        "t",
+        "u",
+        "k-u@tenants.example",
+        &now()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap(),
+        TenantStatus::Registered,
+    );
+    tenant.org_id = Some("ours".to_owned());
+    let mut ledger = Ledger {
+        version: 1,
+        tenants: vec![tenant],
+    };
+    let mut mock = Mock {
+        users: vec![lifecycle::user(
+            "u",
+            "k-u@tenants.example",
+            STATUS_ENABLED,
+            true,
+            &["ours", "theirs"],
+        )],
+        calls: Vec::new(),
+    };
+    let err = delete_tenant(&mut mock, &mut ledger, "k-u@tenants.example", now()).unwrap_err();
+    assert_eq!(err.to_string(), "tenant_foreign_org");
+    assert!(mock.calls.is_empty());
+    assert_eq!(mock.users[0].organizations.len(), 2);
+    assert_eq!(ledger.tenants[0].status, TenantStatus::Registered);
 }
 
 #[test]

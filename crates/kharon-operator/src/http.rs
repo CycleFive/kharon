@@ -33,12 +33,13 @@ impl fmt::Debug for HttpAdmin {
 impl HttpAdmin {
     /// `POST /admin`, check the token shape, keep only the cookie.
     pub fn connect(server: &str, token: Zeroizing<String>) -> Result<Self, OpError> {
+        let server = crate::config::normalize_server(server)?;
         let http = client()?;
-        let server = server.trim().trim_end_matches('/').to_owned();
         let (headers, html) = post_login(&http, &server, &token)?;
         drop(token);
-        login_token_shape(&html)?;
+        let shape = login_token_shape(&html);
         drop(html);
+        shape?;
         let cookie = vw_cookie(&headers).ok_or(OpError::AdminLoginFailed)?;
         Ok(Self {
             http,
@@ -152,7 +153,7 @@ fn post_login(
     http: &reqwest::blocking::Client,
     server: &str,
     token: &str,
-) -> Result<(HeaderMap, String), OpError> {
+) -> Result<(HeaderMap, Zeroizing<String>), OpError> {
     let mut form = Zeroizing::new(String::from("token="));
     form.push_str(&form_escape(token));
     let resp = http
@@ -164,7 +165,7 @@ fn post_login(
     drop(form);
     let headers = resp.headers().clone();
     let status = resp.status().as_u16();
-    let html = resp.text().map_err(|_| OpError::Transport)?;
+    let html = Zeroizing::new(resp.text().map_err(|_| OpError::Transport)?);
     if status == 401 || status == 429 {
         drop(html);
         return Err(OpError::AdminLoginFailed);

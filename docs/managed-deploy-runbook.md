@@ -128,18 +128,29 @@ Order, on the operator host:
 2. `… invite` mints `k-<26 base32 chars>@<tenant_domain>`, invites it,
    and appends the ledger. Hand the address to the customer out of band.
 3. The customer runs `kharon provision --server <url> --email <address> --api-key-out ./api-key.json`.
+   The server URL is `https`, or `http` only for a loopback host.
    The password is printed once, on that terminal. The API key file
    is mode 0600. They then add logins in the web vault (step 7 of the
    design) and hand the key file and the address back (step 5 above).
+   If that command prints the password and then fails after the
+   account exists (organization, API key, or the sync check), keep
+   that password. A later run prints a new one and stops with
+   `tenant_address_taken`; discard only the new one. Reconcile pages
+   a tenant who does not have exactly one organization. Finish the
+   organization by hand, or delete the tenant and invite again.
 4. `… timer` runs invite expiry, then reconcile. Expiry is the only
    automatic delete: an invite still unregistered after `invite_bound`
    (default 24h) whose account never finished registration (`_status`
    1). Reconcile only pages: `unknown_user`, `tenant_foreign_org`,
    `invite_stale`, `tenant_disabled`.
 5. `… delete-tenant --address <address>` disables the user, deletes
-   the organization, deletes the user, and checks the address is gone.
-   A second run is a no-op. Ciphertext stays in snapshots until
-   `backup_retention` expires. Say that retention in the customer terms.
+   the organization recorded for that user, deletes the user, and
+   checks the address is gone. A confirmed organization that is not
+   that one stops the command with `tenant_foreign_org` and deletes
+   nothing. A second run is a no-op. Ciphertext stays in snapshots
+   until `backup_retention` expires. Say that retention in the
+   customer terms. The server URL follows the same rule as
+   `kharon provision`: `https`, or `http` only for a loopback host.
 
 `/admin` is reachable only from the operator network. The proxy is
 that gate; Vaultwarden itself checks only the admin cookie. From a

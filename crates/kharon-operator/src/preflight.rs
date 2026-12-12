@@ -7,6 +7,8 @@
 //! (`settings.hbs`). [`login_token_shape`] reads that attribute, checks
 //! the `$argon2id` prefix, and drops the value. It does not return it.
 
+use zeroize::Zeroizing;
+
 use crate::OpError;
 use crate::model::SupportConfig;
 
@@ -95,6 +97,7 @@ pub fn login_token_shape(html: &str) -> Result<(), OpError> {
     let Some(value) = input_value(html, "admin_token") else {
         return Err(OpError::Refused(Refusal::AdminTokenShapeUnreadable));
     };
+    let value = Zeroizing::new(value);
     let ok = if value.is_empty() {
         Err(OpError::Refused(Refusal::AdminTokenUnset))
     } else if value.starts_with("$argon2id") {

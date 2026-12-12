@@ -60,6 +60,9 @@ pub enum ProvisionError {
     /// The access token did not carry a user id.
     #[error("login token had no user id")]
     NoUserId,
+    /// The server URL is cleartext to a host that is not loopback.
+    #[error("server URL is not https")]
+    CleartextServer,
 }
 
 impl ProvisionError {
@@ -76,6 +79,7 @@ impl ProvisionError {
             Self::Keygen => "keygen",
             Self::Transport => "transport",
             Self::NoUserId => "no_user_id",
+            Self::CleartextServer => "cleartext_server",
         }
     }
 }

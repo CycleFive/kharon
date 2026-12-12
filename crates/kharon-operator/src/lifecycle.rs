@@ -94,8 +94,9 @@ pub fn reconcile(
     let users = admin.users()?;
     let mut findings = Vec::new();
     for user in &users {
-        let known = ledger.open_by_user(&user.id).is_some()
-            || ledger.open_by_address(&user.email).is_some();
+        // Identity is the user id. An address reused by a new id is
+        // unknown, not this tenant.
+        let known = ledger.open_by_user(&user.id).is_some();
         if !known {
             findings.push(Finding {
                 code: FindingCode::UnknownUser,
@@ -108,10 +109,7 @@ pub fn reconcile(
         if !tenant.status.is_open() {
             continue;
         }
-        let Some(user) = users
-            .iter()
-            .find(|u| u.id == tenant.user_id || u.email == tenant.address)
-        else {
+        let Some(user) = users.iter().find(|u| u.id == tenant.user_id) else {
             continue;
         };
         if user.status == STATUS_INVITED && tenant.status == TenantStatus::Invited {
@@ -148,11 +146,13 @@ pub fn reconcile(
     Ok(findings)
 }
 
-/// Delete a ledger invite only when it is still invited, older than the
-/// bound, and the instance `_status` is 1. A registered user is marked
-/// registered and kept. A user who is not in the ledger is not looked
-/// up for deletion. A 404 is not a delete; the row is closed as expired
-/// only once the bound has passed.
+/// Delete a ledger invite only when that same user id is still invited,
+/// older than the bound, and the instance `_status` is 1. A different
+/// user at the address is left alone: no delete, and the row is not
+/// rewritten as registered. A registered user with the ledger's id is
+/// marked registered and kept. A user who is not in the ledger is not
+/// looked up for deletion. A 404 is not a delete; the row is closed as
+/// expired only once the bound has passed.
 pub fn expire_invites(
     admin: &mut dyn AdminApi,
     ledger: &mut Ledger,
@@ -174,18 +174,21 @@ pub fn expire_invites(
                 tenant.status = TenantStatus::Expired;
                 tenant.closed_at = Some(ledger::stamp(now)?);
             }
+            // The address was reused. This row records a different user.
+            // Reconcile pages the new one; expiry does not touch either.
+            Some(user) if user.id != tenant.user_id => {}
             Some(user) if user.status == STATUS_INVITED => {
-                admin.delete_user(&user.id)?;
+                admin.delete_user(&tenant.user_id)?;
                 tenant.status = TenantStatus::Expired;
                 tenant.closed_at = Some(ledger::stamp(now)?);
                 events.push(ExpiryEvent {
                     code: "invite_expired",
-                    user_id: user.id,
+                    user_id: tenant.user_id.clone(),
                     address: tenant.address.clone(),
                 });
             }
             Some(user) => {
-                // Registered, or any other non-invited status. Not a delete.
+                // Same user, registered or any other non-invited status.
                 if user.status == STATUS_ENABLED {
                     tenant.status = TenantStatus::Registered;
                     if user.organizations.len() == 1 {
@@ -198,8 +201,9 @@ pub fn expire_invites(
     Ok(events)
 }
 
-/// Disable, delete each confirmed org, delete the user, require 404.
-/// A by-mail 404 at the start does none of those calls.
+/// Disable, delete the ledger's org, delete the user, require 404.
+/// A second confirmed org is `tenant_foreign_org` and nothing is
+/// deleted. A by-mail 404 at the start does none of those calls.
 pub fn delete_tenant(
     admin: &mut dyn AdminApi,
     ledger: &mut Ledger,
@@ -210,9 +214,31 @@ pub fn delete_tenant(
         close_deleted(ledger, address, now)?;
         return Ok(DeleteOutcome::AlreadyAbsent);
     };
+    let (recorded_org, id_mismatch) = {
+        let recorded = ledger
+            .tenants
+            .iter()
+            .rev()
+            .find(|tenant| tenant.address == address);
+        let mismatch = recorded.is_some_and(|row| user.id != row.user_id);
+        let org = recorded.and_then(|row| row.org_id.clone());
+        (org, mismatch)
+    };
+    if id_mismatch {
+        return Err(OpError::UserIdMismatch);
+    }
+    if holds_foreign_org(&user.organizations, recorded_org.as_deref()) {
+        return Err(OpError::ForeignOrg);
+    }
     admin.disable_user(&user.id)?;
-    for org in &user.organizations {
-        admin.delete_org(&org.id)?;
+    if let Some(org_id) = recorded_org.as_deref() {
+        if user.organizations.iter().any(|org| org.id == org_id) {
+            admin.delete_org(org_id)?;
+        }
+    } else if let [only] = user.organizations.as_slice() {
+        // Reconcile has not stored an org id yet. One confirmed org is
+        // this tenant's; more than one was refused above.
+        admin.delete_org(&only.id)?;
     }
     admin.delete_user(&user.id)?;
     if admin.user_by_mail(address)?.is_some() {
@@ -220,6 +246,14 @@ pub fn delete_tenant(
     }
     close_deleted(ledger, address, now)?;
     Ok(DeleteOutcome::Deleted)
+}
+
+/// True when the user has a confirmed org this deletion must not touch.
+fn holds_foreign_org(orgs: &[crate::model::AdminOrg], recorded: Option<&str>) -> bool {
+    match recorded {
+        Some(id) => orgs.iter().any(|org| org.id != id),
+        None => orgs.len() > 1,
+    }
 }
 
 fn close_deleted(ledger: &mut Ledger, address: &str, now: OffsetDateTime) -> Result<(), OpError> {

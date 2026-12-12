@@ -58,10 +58,7 @@ impl OperatorConfig {
             return Err(OpError::AdminTokenInConfig);
         }
         let raw: RawConfig = toml::from_str(text).map_err(|_| OpError::Config)?;
-        let server = raw.server.trim().trim_end_matches('/').to_owned();
-        if !(server.starts_with("https://") || server.starts_with("http://")) {
-            return Err(OpError::Config);
-        }
+        let server = normalize_server(&raw.server)?;
         Ok(Self {
             server,
             tenant_domain: crate::address::normalize_domain(&raw.tenant_domain)?,
@@ -85,6 +82,31 @@ fn names_admin_token(value: &toml::Value) -> bool {
             .any(|(k, v)| k.to_ascii_lowercase().contains("admin_token") || names_admin_token(v)),
         toml::Value::Array(items) => items.iter().any(names_admin_token),
         _ => false,
+    }
+}
+
+/// `https` anywhere, or `http` only when the host is loopback
+/// (`localhost`, `127.0.0.0/8`, `::1`). Cleartext to any other host
+/// is refused: the admin token and the customer's auth hash must not
+/// cross the network in the clear (#188).
+pub(crate) fn normalize_server(server: &str) -> Result<String, OpError> {
+    let server = server.trim().trim_end_matches('/').to_owned();
+    let url = url::Url::parse(&server).map_err(|_| OpError::Config)?;
+    match url.scheme() {
+        "https" => Ok(server),
+        "http" if host_is_loopback(url.host_str()) => Ok(server),
+        "http" => Err(OpError::CleartextServer),
+        _ => Err(OpError::Config),
+    }
+}
+
+fn host_is_loopback(host: Option<&str>) -> bool {
+    match host {
+        Some("localhost") => true,
+        Some(host) => host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
     }
 }
 

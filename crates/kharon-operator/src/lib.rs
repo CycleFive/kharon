@@ -84,6 +84,17 @@ pub enum OpError {
     /// User delete did not end in a 404.
     #[error("delete_incomplete")]
     DeleteIncomplete,
+    /// The user has a confirmed org that is not the ledger's org.
+    /// Nothing was deleted.
+    #[error("tenant_foreign_org")]
+    ForeignOrg,
+    /// By-mail returned a different user id than the ledger row.
+    /// Nothing was deleted and the row was not rewritten.
+    #[error("user_id_mismatch")]
+    UserIdMismatch,
+    /// `server` is `http://` to a host that is not loopback.
+    #[error("cleartext_server")]
+    CleartextServer,
     /// HTTP client setup or transport failed.
     #[error("transport")]
     Transport,

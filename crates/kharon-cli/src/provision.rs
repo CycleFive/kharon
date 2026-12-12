@@ -40,6 +40,10 @@ pub struct ProvisionArgs {
 }
 
 pub fn command(args: &ProvisionArgs) -> ExitCode {
+    if let Err(e) = normalize_server(&args.server) {
+        eprintln!("kharon: {e} ({})", e.code());
+        return ExitCode::from(2);
+    }
     let mut tty = match OpenOptions::new().write(true).open("/dev/tty") {
         Ok(t) => t,
         Err(e) => {
@@ -168,19 +172,18 @@ pub(crate) fn normalize_server(server: &str) -> Result<String, ProvisionError> {
     let url = url::Url::parse(&server).map_err(|_| ProvisionError::Transport)?;
     match url.scheme() {
         "https" => Ok(server),
-        "http" if host_is_loopback(url.host_str()) => Ok(server),
+        "http" if host_is_loopback(&url) => Ok(server),
         "http" => Err(ProvisionError::CleartextServer),
         _ => Err(ProvisionError::Transport),
     }
 }
 
-fn host_is_loopback(host: Option<&str>) -> bool {
-    match host {
-        Some("localhost") => true,
-        Some(host) => host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback()),
-        None => false,
+fn host_is_loopback(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
     }
 }
 
@@ -288,5 +291,6 @@ mod tests {
             normalize_server("http://localhost").unwrap(),
             "http://localhost"
         );
+        assert_eq!(normalize_server("http://[::1]").unwrap(), "http://[::1]");
     }
 }

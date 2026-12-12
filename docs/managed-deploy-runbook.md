@@ -145,9 +145,13 @@ Order, on the operator host:
    `invite_stale`, `tenant_disabled`.
 5. `… delete-tenant --address <address>` disables the user, deletes
    the organization recorded for that user, deletes the user, and
-   checks the address is gone. A confirmed organization that is not
-   that one stops the command with `tenant_foreign_org` and deletes
-   nothing. A second run is a no-op. Ciphertext stays in snapshots
+   checks the address is gone. The command refuses, and deletes
+   nothing, when the address has no ledger row (`unknown_user`), when
+   the row has no organization id (`org_unrecorded`), or when the user
+   has a confirmed organization that is not that recorded one, including
+   one another tenant's row already records (`tenant_foreign_org`).
+   Reconcile records an organization id only for a membership of type
+   Owner that no other row already holds. A second run is a no-op. Ciphertext stays in snapshots
    until `backup_retention` expires. Say that retention in the
    customer terms. The server URL follows the same rule as
    `kharon provision`: `https`, or `http` only for a loopback host.

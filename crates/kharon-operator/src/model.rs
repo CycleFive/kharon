@@ -14,6 +14,9 @@ use crate::OpError;
 pub const STATUS_ENABLED: i32 = 0;
 /// `_status` for an invite that has not registered (empty password hash).
 pub const STATUS_INVITED: i32 = 1;
+/// `MembershipType::Owner` in Vaultwarden 1.37.5. Admin user JSON
+/// `organizations[].type` uses this number.
+pub const MEMBERSHIP_OWNER: i32 = 0;
 
 /// One user as the admin JSON routes return it. Extra fields are ignored.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -40,6 +43,9 @@ pub struct AdminUser {
 pub struct AdminOrg {
     /// Organization id.
     pub id: String,
+    /// Membership type. `0` is Owner (1.37.5 `MembershipType`).
+    #[serde(rename = "type", default)]
+    pub membership_type: i32,
 }
 
 /// `GET /admin/diagnostics/config`, the support JSON. Booleans are

@@ -193,6 +193,11 @@ fn req_prv_001_config_refuses_an_admin_token_key_without_echoing_it() {
     )
     .unwrap();
     assert_eq!(loopback.server, "http://127.0.0.1:8080");
+    let v6 = OperatorConfig::parse(
+        "server = \"http://[::1]:8080\"\ntenant_domain = \"tenants.example\"\nledger = \"ledger.json\"\n",
+    )
+    .unwrap();
+    assert_eq!(v6.server, "http://[::1]:8080");
 }
 
 #[test]
@@ -429,17 +434,19 @@ fn req_prv_006_reconcile_pages_and_does_not_delete() {
 
 #[test]
 fn req_prv_007_delete_is_ordered_and_idempotent() {
+    let mut tenant = row(
+        "t",
+        "u",
+        "k-u@tenants.example",
+        &now()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap(),
+        TenantStatus::Registered,
+    );
+    tenant.org_id = Some("org".to_owned());
     let mut ledger = Ledger {
         version: 1,
-        tenants: vec![row(
-            "t",
-            "u",
-            "k-u@tenants.example",
-            &now()
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap(),
-            TenantStatus::Registered,
-        )],
+        tenants: vec![tenant],
     };
     let mut mock = Mock {
         users: vec![lifecycle::user(
@@ -500,6 +507,92 @@ fn req_prv_007_delete_refuses_a_foreign_org_and_deletes_nothing() {
     assert!(mock.calls.is_empty());
     assert_eq!(mock.users[0].organizations.len(), 2);
     assert_eq!(ledger.tenants[0].status, TenantStatus::Registered);
+}
+
+#[test]
+fn req_prv_007_reconcile_does_not_adopt_another_tenants_org_and_delete_does_not_remove_it() {
+    let stamp = now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let mut owner = row(
+        "t-a",
+        "user-a",
+        "k-a@tenants.example",
+        &stamp,
+        TenantStatus::Registered,
+    );
+    owner.org_id = Some("org-a".to_owned());
+    let guest = row(
+        "t-b",
+        "user-b",
+        "k-b@tenants.example",
+        &stamp,
+        TenantStatus::Invited,
+    );
+    let mut ledger = Ledger {
+        version: 1,
+        tenants: vec![owner, guest],
+    };
+    let mut guest_user = lifecycle::user(
+        "user-b",
+        "k-b@tenants.example",
+        STATUS_ENABLED,
+        true,
+        &["org-a"],
+    );
+    guest_user.organizations[0].membership_type = crate::model::MEMBERSHIP_OWNER;
+    let mut mock = Mock {
+        users: vec![
+            lifecycle::user(
+                "user-a",
+                "k-a@tenants.example",
+                STATUS_ENABLED,
+                true,
+                &["org-a"],
+            ),
+            guest_user,
+        ],
+        calls: Vec::new(),
+    };
+    let findings = reconcile(
+        &mut mock,
+        &mut ledger,
+        now(),
+        Duration::from_secs(24 * 60 * 60),
+        Duration::from_secs(60 * 60),
+    )
+    .unwrap();
+    assert!(findings.iter().any(|finding| {
+        finding.code == FindingCode::TenantForeignOrg && finding.user_id == "user-b"
+    }));
+    assert_eq!(ledger.tenants[1].org_id, None);
+    assert_eq!(ledger.tenants[0].org_id.as_deref(), Some("org-a"));
+    let err = delete_tenant(&mut mock, &mut ledger, "k-b@tenants.example", now()).unwrap_err();
+    assert_eq!(err.to_string(), "org_unrecorded");
+    assert!(
+        mock.calls
+            .iter()
+            .all(|call| !call.starts_with("delete_org"))
+    );
+}
+
+#[test]
+fn req_prv_006_delete_refuses_a_user_the_ledger_never_recorded() {
+    let mut ledger = Ledger::default();
+    let mut mock = Mock {
+        users: vec![lifecycle::user(
+            "stranger",
+            "other@tenants.example",
+            STATUS_ENABLED,
+            true,
+            &["org"],
+        )],
+        calls: Vec::new(),
+    };
+    let err = delete_tenant(&mut mock, &mut ledger, "other@tenants.example", now()).unwrap_err();
+    assert_eq!(err.to_string(), "unknown_user");
+    assert!(mock.calls.is_empty());
+    assert_eq!(mock.users.len(), 1);
 }
 
 #[test]

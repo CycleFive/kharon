@@ -105,21 +105,24 @@ pub fn reconcile(
             });
         }
     }
-    for tenant in &mut ledger.tenants {
-        if !tenant.status.is_open() {
+    for index in 0..ledger.tenants.len() {
+        if !ledger.tenants[index].status.is_open() {
             continue;
         }
-        let Some(user) = users.iter().find(|u| u.id == tenant.user_id) else {
+        let user_id = ledger.tenants[index].user_id.clone();
+        let address = ledger.tenants[index].address.clone();
+        let status = ledger.tenants[index].status;
+        let Some(user) = users.iter().find(|u| u.id == user_id) else {
             continue;
         };
-        if user.status == STATUS_INVITED && tenant.status == TenantStatus::Invited {
-            let invited_at = ledger::parse_stamp(&tenant.invited_at)?;
+        if user.status == STATUS_INVITED && status == TenantStatus::Invited {
+            let invited_at = ledger::parse_stamp(&ledger.tenants[index].invited_at)?;
             let stale_at = ledger::after(invited_at, invite_bound + timer_period)?;
             if now >= stale_at {
                 findings.push(Finding {
                     code: FindingCode::InviteStale,
                     user_id: user.id.clone(),
-                    address: tenant.address.clone(),
+                    address: address.clone(),
                 });
             }
         }
@@ -128,22 +131,43 @@ pub fn reconcile(
                 findings.push(Finding {
                     code: FindingCode::TenantDisabled,
                     user_id: user.id.clone(),
-                    address: tenant.address.clone(),
+                    address: address.clone(),
                 });
             }
-            if user.organizations.len() != 1 {
-                findings.push(Finding {
+            match own_org(&user.organizations, ledger, &user_id) {
+                Some(org_id) if user.user_enabled => {
+                    ledger.tenants[index].status = TenantStatus::Registered;
+                    ledger.tenants[index].org_id = Some(org_id);
+                }
+                Some(_) => {}
+                None => findings.push(Finding {
                     code: FindingCode::TenantForeignOrg,
                     user_id: user.id.clone(),
-                    address: tenant.address.clone(),
-                });
-            } else if user.user_enabled {
-                tenant.status = TenantStatus::Registered;
-                tenant.org_id = Some(user.organizations[0].id.clone());
+                    address,
+                }),
             }
         }
     }
     Ok(findings)
+}
+
+/// The one confirmed org this user owns, when no other ledger row
+/// already records that org id. Anything else is not this tenant's org.
+fn own_org(orgs: &[crate::model::AdminOrg], ledger: &Ledger, user_id: &str) -> Option<String> {
+    let [only] = orgs else {
+        return None;
+    };
+    if only.membership_type != crate::model::MEMBERSHIP_OWNER {
+        return None;
+    }
+    let held_by_other = ledger.tenants.iter().any(|tenant| {
+        tenant.user_id != user_id && tenant.org_id.as_deref() == Some(only.id.as_str())
+    });
+    if held_by_other {
+        None
+    } else {
+        Some(only.id.clone())
+    }
 }
 
 /// Delete a ledger invite only when that same user id is still invited,
@@ -160,39 +184,44 @@ pub fn expire_invites(
     invite_bound: std::time::Duration,
 ) -> Result<Vec<ExpiryEvent>, OpError> {
     let mut events = Vec::new();
-    for tenant in &mut ledger.tenants {
-        if tenant.status != TenantStatus::Invited {
+    for index in 0..ledger.tenants.len() {
+        if ledger.tenants[index].status != TenantStatus::Invited {
             continue;
         }
-        let invited_at = ledger::parse_stamp(&tenant.invited_at)?;
+        let invited_at = ledger::parse_stamp(&ledger.tenants[index].invited_at)?;
         let due = ledger::after(invited_at, invite_bound)?;
         if now < due {
             continue;
         }
-        match admin.user_by_mail(&tenant.address)? {
+        let address = ledger.tenants[index].address.clone();
+        let user_id = ledger.tenants[index].user_id.clone();
+        match admin.user_by_mail(&address)? {
             None => {
-                tenant.status = TenantStatus::Expired;
-                tenant.closed_at = Some(ledger::stamp(now)?);
+                ledger.tenants[index].status = TenantStatus::Expired;
+                ledger.tenants[index].closed_at = Some(ledger::stamp(now)?);
             }
             // The address was reused. This row records a different user.
             // Reconcile pages the new one; expiry does not touch either.
-            Some(user) if user.id != tenant.user_id => {}
+            Some(user) if user.id != user_id => {}
             Some(user) if user.status == STATUS_INVITED => {
-                admin.delete_user(&tenant.user_id)?;
-                tenant.status = TenantStatus::Expired;
-                tenant.closed_at = Some(ledger::stamp(now)?);
+                admin.delete_user(&user_id)?;
+                ledger.tenants[index].status = TenantStatus::Expired;
+                ledger.tenants[index].closed_at = Some(ledger::stamp(now)?);
                 events.push(ExpiryEvent {
                     code: "invite_expired",
-                    user_id: tenant.user_id.clone(),
-                    address: tenant.address.clone(),
+                    user_id,
+                    address,
                 });
             }
             Some(user) => {
                 // Same user, registered or any other non-invited status.
+                // Do not record an org another row already holds, or a
+                // membership that is not Owner.
                 if user.status == STATUS_ENABLED {
-                    tenant.status = TenantStatus::Registered;
-                    if user.organizations.len() == 1 {
-                        tenant.org_id = Some(user.organizations[0].id.clone());
+                    let org_id = own_org(&user.organizations, ledger, &user_id);
+                    ledger.tenants[index].status = TenantStatus::Registered;
+                    if let Some(org_id) = org_id {
+                        ledger.tenants[index].org_id = Some(org_id);
                     }
                 }
             }
@@ -201,44 +230,46 @@ pub fn expire_invites(
     Ok(events)
 }
 
-/// Disable, delete the ledger's org, delete the user, require 404.
-/// A second confirmed org is `tenant_foreign_org` and nothing is
-/// deleted. A by-mail 404 at the start does none of those calls.
+/// Disable, delete this row's recorded org, delete the user, require 404.
+/// No ledger row is `unknown_user`. No recorded org is `org_unrecorded`.
+/// An org also recorded on another row, or any other confirmed org, is
+/// `tenant_foreign_org`. None of those refusals delete anything.
+/// A by-mail 404 for a known row does none of those calls.
 pub fn delete_tenant(
     admin: &mut dyn AdminApi,
     ledger: &mut Ledger,
     address: &str,
     now: OffsetDateTime,
 ) -> Result<DeleteOutcome, OpError> {
+    let Some(recorded) = ledger
+        .tenants
+        .iter()
+        .rev()
+        .find(|tenant| tenant.address == address)
+        .map(|tenant| (tenant.user_id.clone(), tenant.org_id.clone()))
+    else {
+        return Err(OpError::UnknownUser);
+    };
+    let (recorded_user, recorded_org) = recorded;
     let Some(user) = admin.user_by_mail(address)? else {
         close_deleted(ledger, address, now)?;
         return Ok(DeleteOutcome::AlreadyAbsent);
     };
-    let (recorded_org, id_mismatch) = {
-        let recorded = ledger
-            .tenants
-            .iter()
-            .rev()
-            .find(|tenant| tenant.address == address);
-        let mismatch = recorded.is_some_and(|row| user.id != row.user_id);
-        let org = recorded.and_then(|row| row.org_id.clone());
-        (org, mismatch)
-    };
-    if id_mismatch {
+    if user.id != recorded_user {
         return Err(OpError::UserIdMismatch);
     }
-    if holds_foreign_org(&user.organizations, recorded_org.as_deref()) {
+    let Some(org_id) = recorded_org else {
+        return Err(OpError::OrgUnrecorded);
+    };
+    let shared = ledger.tenants.iter().any(|tenant| {
+        tenant.user_id != recorded_user && tenant.org_id.as_deref() == Some(org_id.as_str())
+    });
+    if shared || holds_foreign_org(&user.organizations, org_id.as_str()) {
         return Err(OpError::ForeignOrg);
     }
     admin.disable_user(&user.id)?;
-    if let Some(org_id) = recorded_org.as_deref() {
-        if user.organizations.iter().any(|org| org.id == org_id) {
-            admin.delete_org(org_id)?;
-        }
-    } else if let [only] = user.organizations.as_slice() {
-        // Reconcile has not stored an org id yet. One confirmed org is
-        // this tenant's; more than one was refused above.
-        admin.delete_org(&only.id)?;
+    if user.organizations.iter().any(|org| org.id == org_id) {
+        admin.delete_org(&org_id)?;
     }
     admin.delete_user(&user.id)?;
     if admin.user_by_mail(address)?.is_some() {
@@ -248,12 +279,9 @@ pub fn delete_tenant(
     Ok(DeleteOutcome::Deleted)
 }
 
-/// True when the user has a confirmed org this deletion must not touch.
-fn holds_foreign_org(orgs: &[crate::model::AdminOrg], recorded: Option<&str>) -> bool {
-    match recorded {
-        Some(id) => orgs.iter().any(|org| org.id != id),
-        None => orgs.len() > 1,
-    }
+/// True when the user has a confirmed org other than the one this row records.
+fn holds_foreign_org(orgs: &[crate::model::AdminOrg], recorded: &str) -> bool {
+    orgs.iter().any(|org| org.id != recorded)
 }
 
 fn close_deleted(ledger: &mut Ledger, address: &str, now: OffsetDateTime) -> Result<(), OpError> {
@@ -312,6 +340,7 @@ pub fn user(
             .iter()
             .map(|id| crate::model::AdminOrg {
                 id: (*id).to_owned(),
+                membership_type: crate::model::MEMBERSHIP_OWNER,
             })
             .collect(),
     }

@@ -94,19 +94,18 @@ pub(crate) fn normalize_server(server: &str) -> Result<String, OpError> {
     let url = url::Url::parse(&server).map_err(|_| OpError::Config)?;
     match url.scheme() {
         "https" => Ok(server),
-        "http" if host_is_loopback(url.host_str()) => Ok(server),
+        "http" if host_is_loopback(&url) => Ok(server),
         "http" => Err(OpError::CleartextServer),
         _ => Err(OpError::Config),
     }
 }
 
-fn host_is_loopback(host: Option<&str>) -> bool {
-    match host {
-        Some("localhost") => true,
-        Some(host) => host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback()),
-        None => false,
+fn host_is_loopback(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
     }
 }
 

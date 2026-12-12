@@ -84,10 +84,17 @@ pub enum OpError {
     /// User delete did not end in a 404.
     #[error("delete_incomplete")]
     DeleteIncomplete,
-    /// The user has a confirmed org that is not the ledger's org.
-    /// Nothing was deleted.
+    /// The user has a confirmed org that is not this row's org, or the
+    /// recorded org id is also on another ledger row. Nothing was deleted.
     #[error("tenant_foreign_org")]
     ForeignOrg,
+    /// This address has no ledger row. Nothing was deleted.
+    #[error("unknown_user")]
+    UnknownUser,
+    /// The ledger row has no organization id, so deletion will not guess
+    /// one. Nothing was deleted.
+    #[error("org_unrecorded")]
+    OrgUnrecorded,
     /// By-mail returned a different user id than the ledger row.
     /// Nothing was deleted and the row was not rewritten.
     #[error("user_id_mismatch")]

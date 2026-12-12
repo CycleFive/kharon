@@ -100,6 +100,7 @@ differently, on purpose.**
 | The account's role | **Owner** of that organization, with manage on its collection | **User**, with **View items** on one collection |
 | Invite, accept, confirm | **None.** There is no second person to invite it | Invite as User, accept as the account, then confirm as yourself, checking the fingerprint phrase |
 | Plans | None to pick: any organization works | A Free organization is enough |
+| When we operate the server | The operator invites the account. You run `kharon provision` on your own machine. [Service-hosted Vaultwarden](managed-deploy-runbook.md#service-hosted-vaultwarden) | Not this path. Cloud stays on the steps below |
 
 **This is how we want Vaultwarden set up.** On a Vaultwarden that
 exists for kharon, whether you self-host it or we run it for a
@@ -119,6 +120,15 @@ on you. (`kharon doctor` is planned to warn about an Owner on
 Bitwarden cloud and only note it on Vaultwarden.)
 
 **Vaultwarden path:**
+
+On a Vaultwarden **we operate** (one shared instance, signups off),
+skip the manual account and organization steps. The operator invites
+the account, and you run `kharon provision` on your own machine. That
+command prints the master password once, creates the account, the
+organization and the `kharon` collection, and writes the personal API
+key. See
+[Service-hosted Vaultwarden](managed-deploy-runbook.md#service-hosted-vaultwarden).
+A Vaultwarden you run yourself still follows the two steps below.
 
 1. Create the dedicated account with the password you set up above
    (a Vaultwarden may have signups disabled: then have the server's

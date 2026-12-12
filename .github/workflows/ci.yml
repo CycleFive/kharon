@@ -50,6 +50,24 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # REQ-PRV-001 / REQ-PRV-009: kharond must not link the operator
+      # tool or the customer keygen crate, and the binary must not
+      # contain RSA keygen. `cargo tree` is not run from inside a test
+      # (it would take the target lock).
+      - name: kharond excludes provisioning crates and RSA keygen
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree=$(cargo tree -p kharond --prefix none)
+          if printf '%s\n' "$tree" | grep -E 'kharon-operator|kharon-vwkeygen'; then
+            echo "kharond links a provisioning crate" >&2
+            exit 1
+          fi
+          cargo build -p kharond
+          if nm target/debug/kharond | grep -q 'RsaPrivateKey3new'; then
+            echo "RSA keygen is linked into kharond" >&2
+            exit 1
+          fi
       # #220 item 1: the 20 s mux ping (PING_INTERVAL) across an idle
       # period. 25 s of real time, so it stays out of the default run.
       - name: req_arch_002 idle ws session keepalive (25 s)

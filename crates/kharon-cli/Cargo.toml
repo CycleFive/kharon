@@ -39,6 +39,12 @@ kharon-recording = { path = "../kharon-recording", version = "0.0.0" }
 # in the tree as a dev-dependency of the connector crates.
 kharon-connector = { path = "../kharon-connector", version = "0.0.0" }
 rcgen = { version = "0.13", features = ["crypto", "ring"] }
+# `kharon provision` (REQ-PRV-004). The keygen crate is not a kharond
+# dependency. reqwest matches kharond's TLS stack.
+kharon-vwkeygen = { path = "../kharon-vwkeygen", version = "0.0.0" }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "blocking"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
 
 [dev-dependencies]
 # The bundle's connector.toml is checked with the connector's own loader.

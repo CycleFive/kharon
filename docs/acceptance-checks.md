@@ -158,8 +158,11 @@ Do these in order and post each result on the run's issue.
    is part of the run.
 2. **Redeploy** from master at the commit the run pins. In the
    instance's checkout, check out that commit, then
-   `docker compose build kharon` and `docker compose up -d`. Only the
-   kharon container is recreated. **Keep the data volume:** never
+   `docker compose build kharon` and `docker compose up -d kharon`.
+   Name the service, so only the kharon container is recreated: a bare
+   `docker compose up -d` also recreates any other service in the
+   project whose config has drifted, such as cloudflared or a bundled
+   Vaultwarden. **Keep the data volume:** never
    `docker compose down -v`, and never delete or replace the volume.
    It holds kharond's state, including the audit log and the teach
    registry.

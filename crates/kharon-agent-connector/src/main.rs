@@ -238,12 +238,19 @@ async fn session(
     outage: &mut Outage,
     authed_at: &mut Option<Instant>,
 ) -> Result<(), ClientError> {
-    let mut on_auth = || {
+    let mut on_auth = |wire_version| {
         outage.on_auth();
         *authed_at = Some(Instant::now());
-        eprintln!("kharon-agent-connector: authenticated");
+        eprintln!("{}", authenticated_line(wire_version));
     };
     run_agent_v2(params, state, &mut on_auth).await
+}
+
+/// The connector's own attach line (#436): it names the wire version
+/// the broker selected for this session (`wire=v1|v2`) — after a
+/// downgrade to a v1-only broker that is v1, not the v2 offered.
+fn authenticated_line(wire_version: u8) -> String {
+    format!("kharon-agent-connector: authenticated wire=v{wire_version}")
 }
 
 async fn run_until_signal(params: AgentParams, at: At) {
@@ -448,6 +455,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn authenticated_line_names_the_negotiated_wire_version() {
+        // #436: v2 when the broker selected v2, v1 after a downgrade.
+        assert_eq!(
+            super::authenticated_line(kharon_connector::WIRE_VERSION_V2),
+            "kharon-agent-connector: authenticated wire=v2"
+        );
+        assert_eq!(
+            super::authenticated_line(kharon_connector::WIRE_VERSION),
+            "kharon-agent-connector: authenticated wire=v1"
+        );
     }
 
     #[test]

@@ -20,7 +20,8 @@
 //! of OQ-14 can change them in one place.
 //!
 //! Each accepted session is logged on attach (after `AUTH_OK`) and on
-//! detach, with the agent id and peer address and never the credential
+//! detach, with the agent id, peer address and the negotiated wire
+//! version (`wire=v1|v2`, #436) and never the credential
 //! (#150). These are log lines, not audit entries: the audit chain records
 //! requests, grants, fills and owner actions (SPEC §7, REQ-AUD-003), and a
 //! transport attach changes none of them. Two connector events are audit
@@ -74,6 +75,10 @@ pub enum ConnectorEvent {
         agent_id: String,
         transport: SessionTransport,
         peer: SocketAddr,
+        /// The wire version the session negotiated — the version the
+        /// broker selected for the hello's offer, after any downgrade
+        /// to v1 (#436, REQ-ARCH-006). Never the offered/max version.
+        wire_version: u8,
     },
     /// An attached session ended. `replaced` is true when a newer session
     /// for the same agent superseded it.
@@ -105,10 +110,11 @@ impl fmt::Display for ConnectorEvent {
                 agent_id,
                 transport,
                 peer,
+                wire_version,
             } => {
                 write!(
                     f,
-                    "agent connector attached: agent={agent_id} transport={transport} peer={peer}"
+                    "agent connector attached: agent={agent_id} transport={transport} peer={peer} wire=v{wire_version}"
                 )
             }
             Self::Detached {
@@ -205,6 +211,14 @@ pub trait ConnectorSessions: Send + Sync {
     /// its token's expiry, or bound to a token record that has since
     /// been revoked, is not live.
     fn session_since(&self, agent_id: &str) -> Option<u64>;
+
+    /// The wire version `agent_id`'s live, unexpired connector
+    /// session negotiated (#436), or `None` when there is none.
+    /// Default: unknown (test doubles predate the report).
+    fn session_wire_version(&self, agent_id: &str) -> Option<u8> {
+        let _ = agent_id;
+        None
+    }
 }
 
 /// Why a hello was refused: the `detail_code` of its
@@ -612,6 +626,19 @@ impl Hub {
             .map(|live| live.since_unix)
     }
 
+    /// The wire version `agent_id`'s live session negotiated (#436),
+    /// or `None` when it has none. The same liveness as
+    /// [`Self::session_since`].
+    pub fn session_wire_version(&self, agent_id: &str) -> Option<u8> {
+        let now = unix_now();
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(agent_id)
+            .filter(|live| self.live_now(live, now))
+            .map(|live| live.wire_version)
+    }
+
     /// Drop `agent_id`'s session, if any. The agent is expected to redial.
     pub fn disconnect(&self, agent_id: &str) {
         if let Some(live) = self
@@ -996,6 +1023,10 @@ impl Hub {
 impl ConnectorSessions for Hub {
     fn session_since(&self, agent_id: &str) -> Option<u64> {
         self.session_since(agent_id)
+    }
+
+    fn session_wire_version(&self, agent_id: &str) -> Option<u8> {
+        self.session_wire_version(agent_id)
     }
 }
 
@@ -1410,6 +1441,7 @@ async fn authenticate_and_serve<S>(
         agent_id: agent_id.clone(),
         transport,
         peer,
+        wire_version: version,
     });
     let (id, replaced) = hub.insert(
         agent_id.clone(),
@@ -1551,6 +1583,7 @@ async fn serve_v2<S>(
                 agent_id: agent_id.clone(),
                 transport,
                 peer,
+                wire_version: WIRE_VERSION_V2,
             });
             let (id, replaced) = hub.insert(
                 agent_id.clone(),

@@ -889,6 +889,15 @@ impl<S: VaultView, C: Clock> Broker<S, C> {
             .and_then(|sessions| sessions.session_since(agent_id))
     }
 
+    /// The wire version `agent_id`'s live, unexpired connector
+    /// session negotiated (#436), or `None` on the same terms as
+    /// [`Self::connector_session_since`].
+    pub fn connector_session_wire_version(&self, agent_id: &str) -> Option<u8> {
+        self.connector_sessions
+            .as_ref()
+            .and_then(|sessions| sessions.session_wire_version(agent_id))
+    }
+
     /// Use `clock` for grant TTLs and the request timeout instead of
     /// the system clock (tests drive both lock and grant timers with
     /// one `ManualClock`).

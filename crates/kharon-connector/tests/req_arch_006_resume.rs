@@ -332,9 +332,9 @@ async fn req_arch_006_v2_agent_downgrades_against_a_v1_only_broker() {
     );
     let agent = tokio::spawn(async move {
         let mut state = AgentV2State::default();
-        let mut authed = false;
-        let result = run_agent_v2(&params, &mut state, &mut || authed = true).await;
-        (state, authed, result)
+        let mut authed_wire: Option<u8> = None;
+        let result = run_agent_v2(&params, &mut state, &mut |wire| authed_wire = Some(wire)).await;
+        (state, authed_wire, result)
     });
 
     // The session that lands is a v1 session (the broker only speaks
@@ -353,11 +353,18 @@ async fn req_arch_006_v2_agent_downgrades_against_a_v1_only_broker() {
     assert_eq!(read_n(&mut io, 8).await, b"v1-bytes");
 
     session.shutdown();
-    let (state, authed, _) = tokio::time::timeout(Duration::from_secs(10), agent)
+    let (state, authed_wire, _) = tokio::time::timeout(Duration::from_secs(10), agent)
         .await
         .expect("the agent did not notice the shutdown")
         .unwrap();
-    assert!(authed, "the downgrade retry authenticated");
+    // #436: the auth callback — the connector's own attach log line
+    // is built from it — reports the negotiated version, so a
+    // downgraded session logs `wire=v1`, not the v2 it offered.
+    assert_eq!(
+        authed_wire,
+        Some(kharon_connector::WIRE_VERSION),
+        "the downgrade retry authenticated on wire v1"
+    );
     assert_eq!(
         state.offered_version(),
         kharon_connector::WIRE_VERSION,
@@ -881,7 +888,7 @@ async fn req_arch_006_eof_mid_hello_does_not_downgrade_and_the_next_dial_resumes
         let params = params.clone();
         async move {
             let mut state = AgentV2State::default();
-            let r = run_agent_v2(&params, &mut state, &mut || {}).await;
+            let r = run_agent_v2(&params, &mut state, &mut |_| {}).await;
             (state, r)
         }
     });
@@ -911,7 +918,7 @@ async fn req_arch_006_eof_mid_hello_does_not_downgrade_and_the_next_dial_resumes
     broker
         .drop_hello
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let result = run_agent_v2(&params, &mut state, &mut || {}).await;
+    let result = run_agent_v2(&params, &mut state, &mut |_| {}).await;
     assert!(result.is_err(), "the EOF dial fails, as a dial");
     assert_eq!(
         state.offered_version(),
@@ -928,7 +935,7 @@ async fn req_arch_006_eof_mid_hello_does_not_downgrade_and_the_next_dial_resumes
         .drop_hello
         .store(false, std::sync::atomic::Ordering::SeqCst);
     let third = tokio::spawn(async move {
-        let r = run_agent_v2(&params, &mut state, &mut || {}).await;
+        let r = run_agent_v2(&params, &mut state, &mut |_| {}).await;
         (state, r)
     });
     wait_for("the resume landed", || {

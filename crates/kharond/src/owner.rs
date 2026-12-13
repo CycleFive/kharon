@@ -30,10 +30,11 @@
 //!   configured: how many of its requests arrived without a usable
 //!   `CF-Connecting-IP` (they are not throttled; a count that grows
 //!   means the edge is not sending the header). It also carries
-//!   `"agents":[{"id":…,"attached":<bool>,"since":<unix seconds>}]`:
+//!   `"agents":[{"id":…,"attached":<bool>,"since":<unix seconds>,"wire":"v2"}]`:
 //!   every configured agent, `attached` when it holds a live
-//!   connector session (#406, for `kharon doctor`); `since` is
-//!   present only for an attached agent.
+//!   connector session (#406, for `kharon doctor`); `since` and
+//!   `wire` (the negotiated wire version, #436) are present only
+//!   for an attached agent.
 //! - `{"op":"revoke_grant","grant_id":"g_…"}` — REQ-REV-001.
 //! - `{"op":"revoke_agent","agent_id":"…"}` — REQ-REV-001 (token +
 //!   grants). Durable (#132): the `token_revoke` entry binds the
@@ -513,6 +514,10 @@ pub struct AgentAttachment {
     /// Unix seconds when the live connector session began, or
     /// `None` when the agent holds no session.
     pub since: Option<u64>,
+    /// The wire version the live connector session negotiated
+    /// (#436), or `None` when the agent holds no session (or the
+    /// session source does not report it).
+    pub wire: Option<u8>,
 }
 
 /// The owner-facing hint for [`OwnerFailure::ScopeTooBroad`] (#243),
@@ -1232,6 +1237,10 @@ struct StatusAgentRow {
     attached: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     since: Option<u64>,
+    /// The negotiated wire version as `v1` / `v2` (#436), the same
+    /// token the attach log line carries after `wire=`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wire: Option<String>,
 }
 
 /// The request's `domain`, normalized to its site key; `None` when absent or blank.
@@ -1332,6 +1341,7 @@ fn status_response(
                 id: a.id.clone(),
                 attached: a.since.is_some(),
                 since: a.since,
+                wire: a.wire.map(|v| format!("v{v}")),
             })
             .collect(),
     };
@@ -1355,16 +1365,18 @@ mod tests {
             AgentAttachment {
                 id: "assistant".to_owned(),
                 since: Some(1_700_000_000),
+                wire: Some(2),
             },
             AgentAttachment {
                 id: "beta".to_owned(),
                 since: None,
+                wire: None,
             },
         ];
         assert_eq!(
             status_response(false, None, &agents),
             "{\"ok\":true,\"locked\":false,\"agents\":[\
-             {\"id\":\"assistant\",\"attached\":true,\"since\":1700000000},\
+             {\"id\":\"assistant\",\"attached\":true,\"since\":1700000000,\"wire\":\"v2\"},\
              {\"id\":\"beta\",\"attached\":false}]}\n"
         );
         // No agents configured: the field is present and empty, so a

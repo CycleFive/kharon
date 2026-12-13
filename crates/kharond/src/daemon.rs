@@ -401,6 +401,7 @@ impl OwnerOps for DaemonOwner {
             .map(|id| crate::owner::AgentAttachment {
                 id: id.clone(),
                 since: self.broker.connector_session_since(id),
+                wire: self.broker.connector_session_wire_version(id),
             })
             .collect()
     }

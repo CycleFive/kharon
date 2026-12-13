@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use argon2::Argon2;
-use kharon_connector::Transport as Dial;
+use kharon_connector::{AgentV2State, Transport as Dial, run_agent_v2};
 use kharond::api::token::{ParamFloor, TUNNEL_PREFIX, TokenStore, generate_tunnel_with};
 use kharond::connector::{
     AgentParams, ClientError, ConnectorEvent, Hub, SessionTransport, accept, pin_of_der,
@@ -135,17 +135,20 @@ async fn req_aud_150_attach_and_detach_logged_once() {
         agent_id,
         transport,
         peer,
+        wire_version,
     } = &seen[0]
     else {
         panic!("expected an attach, got {seen:?}");
     };
     assert_eq!(agent_id, "assistant");
     assert_eq!(*transport, SessionTransport::Tls);
+    // #436: `run_agent_once` speaks v1, so the attach names v1.
+    assert_eq!(*wire_version, kharon_connector::WIRE_VERSION);
     assert!(peer.ip().is_loopback(), "{peer}");
     let line = seen[0].to_string();
     assert_eq!(
         line,
-        format!("agent connector attached: agent=assistant transport=tls peer={peer}")
+        format!("agent connector attached: agent=assistant transport=tls peer={peer} wire=v1")
     );
     assert!(!line.contains(&rig.token));
     assert!(!line.contains(TUNNEL_PREFIX));
@@ -228,4 +231,49 @@ async fn req_aud_150_replaced_session_logged_as_replaced() {
     rig.hub.disconnect("assistant");
     let _ = tokio::time::timeout(Duration::from_secs(2), a).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), b).await;
+}
+
+/// #436: a v2 attach logs `wire=v2` on the broker side, and the
+/// connector side's auth callback — the value the agent connector's
+/// own `authenticated wire=v…` line is built from — reports the same
+/// negotiated version. (The downgrade half, where that callback
+/// reports v1, is covered in kharon-connector's
+/// `req_arch_006_v2_agent_downgrades_against_a_v1_only_broker`.)
+#[tokio::test(flavor = "multi_thread")]
+async fn req_aud_150_v2_attach_logs_wire_v2() {
+    let rig = rig(true).await;
+    let p = params(&rig);
+    let agent = tokio::spawn(async move {
+        let mut state = AgentV2State::default();
+        let mut authed_wire: Option<u8> = None;
+        let result = run_agent_v2(&p, &mut state, &mut |wire| authed_wire = Some(wire)).await;
+        (authed_wire, result)
+    });
+    wait_connected(&rig.hub).await;
+
+    let seen = events(&rig);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let ConnectorEvent::Attached {
+        peer, wire_version, ..
+    } = &seen[0]
+    else {
+        panic!("expected an attach, got {seen:?}");
+    };
+    assert_eq!(*wire_version, kharon_connector::WIRE_VERSION_V2);
+    assert_eq!(
+        seen[0].to_string(),
+        format!("agent connector attached: agent=assistant transport=tls peer={peer} wire=v2")
+    );
+    // The status seam (#436): the live session reports its version.
+    assert_eq!(
+        rig.hub.session_wire_version("assistant"),
+        Some(kharon_connector::WIRE_VERSION_V2)
+    );
+
+    rig.hub.disconnect("assistant");
+    let (authed_wire, _) = tokio::time::timeout(Duration::from_secs(5), agent)
+        .await
+        .expect("the v2 agent did not end after the disconnect")
+        .unwrap();
+    assert_eq!(authed_wire, Some(kharon_connector::WIRE_VERSION_V2));
 }

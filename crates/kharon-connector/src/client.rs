@@ -288,16 +288,18 @@ impl AgentV2State {
 /// starts a fresh session. A v1-only broker downgrades the state to
 /// v1 permanently; the downgrade loses resumability only (the pin and
 /// the credential check are version-independent). `on_auth` runs once
-/// per successful authentication.
+/// per successful authentication, with the wire version the broker
+/// selected for that session — the negotiated version after any
+/// downgrade (#436), never the version that was offered.
 pub async fn run_agent_v2(
     params: &AgentParams,
     state: &mut AgentV2State,
-    on_auth: &mut (dyn FnMut() + Send),
+    on_auth: &mut (dyn FnMut(u8) + Send),
 ) -> Result<(), ClientError> {
     state.last_end = None;
     if state.version == WIRE_VERSION {
         let session = connect_and_auth(params).await?;
-        on_auth();
+        on_auth(session.wire_version());
         state.last_end = Some(session.serve().await?);
         return Ok(());
     }
@@ -338,7 +340,7 @@ pub async fn run_agent_v2(
             state.version = WIRE_VERSION;
             state.discard_core();
             let session = connect_and_auth(params).await?;
-            on_auth();
+            on_auth(session.wire_version());
             state.last_end = Some(session.serve().await?);
             return Ok(());
         }
@@ -366,7 +368,7 @@ pub async fn run_agent_v2(
             return Err(e);
         }
     };
-    on_auth();
+    on_auth(session.wire_version());
     let AuthedSession {
         stream,
         session_token,
@@ -980,7 +982,7 @@ mod tests {
             let params = params.clone();
             async move {
                 let mut state = AgentV2State::default();
-                let r = run_agent_v2(&params, &mut state, &mut || {}).await;
+                let r = run_agent_v2(&params, &mut state, &mut |_| {}).await;
                 (state, r)
             }
         });
@@ -1012,7 +1014,7 @@ mod tests {
         // 1.5 s — squarely mid-dial.
         state.start_park_timer(Duration::from_millis(250));
         let second = tokio::spawn(async move {
-            let r = run_agent_v2(&params, &mut state, &mut || {}).await;
+            let r = run_agent_v2(&params, &mut state, &mut |_| {}).await;
             (state, r)
         });
         wait_for_client_test("the resume landed", || {
@@ -1104,7 +1106,7 @@ mod tests {
             ),
             ..AgentV2State::default()
         };
-        let r = run_agent_v2(&params, &mut state, &mut || {}).await;
+        let r = run_agent_v2(&params, &mut state, &mut |_| {}).await;
         assert!(r.is_err(), "the dial to a dead broker fails");
         assert!(
             !core.is_dead(),

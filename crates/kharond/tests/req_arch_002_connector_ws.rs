@@ -125,10 +125,15 @@ async fn ws_fill_over_public_ingress() {
             ),
             "{events:?}"
         );
+        // #436: `run_agent_once` speaks v1, so the attach line ends
+        // with the negotiated version, `wire=v1`.
         assert!(
             events[0]
                 .to_string()
                 .starts_with("agent connector attached: agent=assistant transport=ws peer=")
+                && events[0].to_string().ends_with(" wire=v1"),
+            "{}",
+            events[0]
         );
     }
 

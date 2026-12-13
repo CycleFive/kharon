@@ -285,6 +285,28 @@ registry recorded `last=succeeded`. No secret values appeared in the
 run's logs. A site whose login needs a per-site anti-bot step stays
 out of scope; that belongs to a site-specific integration.
 
+## Service-hosted Vaultwarden
+
+When the customer's vault is a Vaultwarden we operate, the operator
+invites the tenant account through the Vaultwarden Admin API and the
+customer registers it with `kharon provision`
+([#402](https://github.com/CycleFive/kharon/issues/402), design
+[`vaultwarden-provisioning.md`](vaultwarden-provisioning.md), steps in
+the [managed deploy runbook](managed-deploy-runbook.md#service-hosted-vaultwarden)).
+Bitwarden cloud stays on the guided path.
+
+The first hosted-provisioning run passed on 2026-12-13
+([#440](https://github.com/CycleFive/kharon/issues/440), M5 exit
+criterion 2) on the kharon-407 test instance, against a Vaultwarden
+1.37.5 stood up for the run. Preflight, invite, `kharon provision` and
+reconcile all succeeded, and the instance ended with one user, one
+organization, one collection and one owner membership. kharond then
+unlocked on the provisioned vault, and an agent fill of a test login
+returned `filled`. The run's logs held one value-free line for each
+grant decision and for the fill, and no secret values. The run did not
+cover `/admin` refused at a reverse proxy, invite expiry or tenant
+deletion.
+
 ## Parked / not planned
 
 - **1Password integration.** A dev partnership between 1Password and

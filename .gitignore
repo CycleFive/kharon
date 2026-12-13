@@ -3,3 +3,6 @@
 # Local output of scripts/release.sh archive
 /kharon-v*.tar.gz
 /kharon-v*.tar.gz.sha256
+
+# Local tool logs
+*.log

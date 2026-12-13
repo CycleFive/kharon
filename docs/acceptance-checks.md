@@ -9,6 +9,10 @@ one real fill, and the canary checks for REQ-GOAL-002 (SPEC §1).
 line or an agent's context.** Evidence posts carry counts, paths,
 statuses and lengths only.
 
+Milestone live runs (#422, #440) don't stand up a new deploy each
+time. They use the standing test instance, kharon-407, under the rules
+in [Standing test instance](#6-standing-test-instance-kharon-407).
+
 ## 1. Edge
 
 Run [`deploy/checks/edge-checks.sh`](../deploy/checks/edge-checks.sh)
@@ -132,3 +136,69 @@ Any hit in a kharon-controlled surface stops the run: the broker's
 logs or data volume, cloudflared, the connector, or the fill browser
 profile. Post only the surface and the count, then file a bug. Tick
 an acceptance row only with its evidence linked.
+
+## 6. Standing test instance (kharon-407)
+
+kharon-407 is the first-run install from #407. On 2026-12-02 Lothrop
+decided to keep it as the semi-permanent dev/test instance, and to
+redeploy it with updates for each live test instead of building a new
+rig per run. Both parts of #422 ran on it, and so does M5's live run
+(#440).
+
+**Which instance.** A live run uses kharon-407 unless its issue names
+another rig. Where it runs, its hostnames and its tunnel stay out of
+this repository, issues and chat. Evidence calls it kharon-407.
+
+### Before each run
+
+Do these in order and post each result on the run's issue.
+
+1. **Lothrop's go.** kharon-407 is a live system, so a run starts only
+   after his go in #needs-lothrop (team protocol rule 2). The redeploy
+   is part of the run.
+2. **Redeploy** from master at the commit the run pins. In the
+   instance's checkout, check out that commit, then
+   `docker compose build kharon` and `docker compose up -d`. Only the
+   kharon container is recreated. **Keep the data volume:** never
+   `docker compose down -v`, and never delete or replace the volume.
+   It holds kharond's state, including the audit log and the teach
+   registry.
+3. **Record** the commit and the new image id (for example
+   `docker compose images kharon`) in the run's evidence.
+4. **`kharon doctor` passes 6/6**, `agent attached` included:
+   `docker compose exec kharon kharon doctor`. Run the container's
+   binary, which matches the redeployed commit; a `kharon` CLI on the
+   host may be an older build. If `agent attached` fails, the agent
+   host's connector has to reattach to the new daemon first. Nothing
+   else starts until doctor reads `6 passed, 0 failed`.
+5. **List the teach registry** with
+   `docker compose exec kharon kharon teach list` and post it
+   verbatim. Methods stay in the registry between runs on purpose (the
+   OpenStreetMap method from #422 part B is one). A method the run
+   didn't expect is reported, not removed.
+
+### The vault
+
+- **Test logins only:** the login-fixtures pair from
+  [first-run](first-run.md#7-check-it-with-kharon-doctor-then-do-a-first-fill)
+  and the throwaway account from #422 part B. Never a real account,
+  and never a login anyone uses.
+- The test credentials live in kharon-407's own Vaultwarden and
+  nowhere else: not in this repository, an issue, a chat, a command
+  line or an agent's context.
+- A run that needs a Vaultwarden of its own, like #440's
+  service-hosted instance, stands up or resets only that instance. It
+  leaves the Vaultwarden that holds the standing test logins as it is.
+
+### During and after a run
+
+- **Lothrop owns unlock and approvals.** The master password and the
+  passkey are his, and only he approves a grant. kharond stays locked
+  until he unlocks it.
+- **Agents never read item values:** not in the web vault, not with
+  `bw`, not from a log. Evidence is counts, statuses, lengths and
+  value-free log lines, and the stop rule in section 5 applies.
+- **A run removes only the methods it imported**
+  (`kharon teach remove <DOMAIN>`) and posts `teach list` afterwards.
+- Leave the instance running at the run's commit. The next run
+  redeploys it.

@@ -461,9 +461,11 @@ Not covered by "never decryption", stated so nobody over-reads it:
 - **Web-vault crypto upgrades.** The customer signs in to the web vault as
   the tenant account. If a current web vault migrates that account to
   "account cryptography v2" (EncString type 7, COSE keys), kharond refuses
-  the account (fail closed, OQ-8). Whether Vaultwarden 1.37.5 with its
-  bundled web vault does that migration is **unverified** and is the first
-  thing the #440 live run should check.
+  the account (fail closed, OQ-8). Vaultwarden 1.37.5 with its bundled
+  web vault did not do that migration on a first sign-in in the #440
+  live run (2026-12-13): the account's keys stayed EncString type 2 and
+  kharond unlocked afterwards. A later web vault may differ, so check it
+  again when the pinned Vaultwarden version changes.
 - **API keys in the clear in the DB** (above): integrity across tenants on a
   DB or backup leak.
 

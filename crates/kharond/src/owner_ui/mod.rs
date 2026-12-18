@@ -1977,13 +1977,20 @@ impl OwnerUi {
         }) {
             return Some(respond(StatusCode::BAD_REQUEST, "bad_request", None));
         }
-        match serde_json::from_slice::<Value>(&req.body) {
-            Ok(v) if json_has_password_key(&v) => {
-                self.fail(req, "password_rejected");
-                Some(respond(StatusCode::BAD_REQUEST, "password_rejected", None))
-            }
-            Ok(_) => None,
-            Err(_) => Some(respond(StatusCode::BAD_REQUEST, "bad_request", None)),
+        // The parsed tree is a plain second copy of the body's
+        // strings; `has_password_key_then_wipe` wipes it on every
+        // path out of the check, found or not (REQ-CRY-006, #416).
+        // A body that does not parse makes no tree, so there is
+        // nothing to wipe on the `bad_request` path.
+        let mut value = match serde_json::from_slice::<Value>(&req.body) {
+            Ok(v) => v,
+            Err(_) => return Some(respond(StatusCode::BAD_REQUEST, "bad_request", None)),
+        };
+        if has_password_key_then_wipe(&mut value) {
+            self.fail(req, "password_rejected");
+            Some(respond(StatusCode::BAD_REQUEST, "password_rejected", None))
+        } else {
+            None
         }
     }
 
@@ -2513,15 +2520,30 @@ fn json_object(body: &[u8]) -> Option<Value> {
     }
 }
 
-fn json_has_password_key(v: &Value) -> bool {
-    match v {
-        Value::Object(map) => {
-            map.keys().any(|k| k.eq_ignore_ascii_case("password"))
-                || map.values().any(json_has_password_key)
+/// The password check on a parsed owner-UI body, which then wipes
+/// every string in the tree before it drops (REQ-CRY-006, #416).
+///
+/// The tree is a second, plain copy of each string value in the
+/// body, made only for this check. The value under a `password`
+/// key is a refused master password, and a secret under any other
+/// key is copied just the same. Freed unwiped, such a copy outlives
+/// the request: the allocator overwrites only its first 16 bytes
+/// with free-list pointers, so the tail of a longer value stayed
+/// readable until the allocation happened to be reused. That is
+/// the same pattern the owner socket's OAuth check fixed in #414.
+fn has_password_key_then_wipe(value: &mut Value) -> bool {
+    fn walk(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => {
+                map.keys().any(|k| k.eq_ignore_ascii_case("password")) || map.values().any(walk)
+            }
+            Value::Array(items) => items.iter().any(walk),
+            _ => false,
         }
-        Value::Array(items) => items.iter().any(json_has_password_key),
-        _ => false,
     }
+    let found = walk(value);
+    crate::cdp::client::zeroize_strings(value);
+    found
 }
 
 fn header_str(headers: &axum::http::HeaderMap, name: header::HeaderName) -> Option<String> {
@@ -3257,6 +3279,29 @@ mod tests {
         assert!(enroll.contains(r#"type="text""#));
         assert!(!enroll.contains(r#"type="password""#));
         assert_eq!(SESSION_TTL, Duration::from_secs(15 * 60));
+    }
+
+    /// REQ-CRY-006 (#416): the password check's parsed copy of the
+    /// body has every string wiped before it drops, whether or not
+    /// a `password` key was found, at any depth.
+    #[test]
+    fn the_password_check_wipes_its_copy_of_the_body() {
+        let mut found = json!({
+            "op": "login",
+            "nested": {"list": [{"PASSWORD": "CANARY-PASSWORD-416"}, 7, null]},
+        });
+        assert!(has_password_key_then_wipe(&mut found));
+        assert_eq!(
+            found,
+            json!({
+                "op": "",
+                "nested": {"list": [{"PASSWORD": ""}, 7, null]},
+            })
+        );
+
+        let mut clean = json!({"op": "scan", "needle": "CANARY-NEEDLE-416"});
+        assert!(!has_password_key_then_wipe(&mut clean));
+        assert_eq!(clean, json!({"op": "", "needle": ""}));
     }
 
     #[test]

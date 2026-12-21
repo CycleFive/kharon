@@ -39,7 +39,8 @@ needs a secret except step 5.
    cannot give Chromium a user namespace needs `--no-sandbox`; the
    pilot ran that way under an AppArmor user-namespace restriction.
    Keep it running with whatever supervisor the runtime has (systemd,
-   s6, a process manager, the runtime's own restart policy).
+   s6, a process manager, the runtime's own restart policy); see
+   [Keeping it running after a reboot](#keeping-it-running-after-a-reboot).
 2. **The managed policy.** Write the same JSON the script writes,
    with password manager, leak detection, autofill, payment-method
    query, sync and metrics off, to the policy directory of the
@@ -91,6 +92,67 @@ needs a secret except step 5.
    [MCP client](deployment.md#mcp-client). Tool names and schemas are
    [`docs/api/mcp-tools.json`](api/mcp-tools.json).
    Apply the [agent harness policy](deployment.md#agent-harness-policy-spec-oq-3).
+
+### Keeping it running after a reboot
+
+Nothing restarts a Chromium or a connector that was started by hand.
+After the agent host reboots, the connector stays down,
+`kharon doctor` reads 5/6 with `agent attached` failing, and fills
+are refused until someone notices. That cost 19.5 minutes in #440
+and happened the same way in #422 part B (#460). A host set up by
+[`provision-connector.sh`](../deploy/agent-host/provision-connector.sh)
+already has both units and needs nothing more.
+
+- **A host with systemd, where you are root** (a VM or a machine you
+  run). Once steps 2 and 4–6 are done (the policy, the binary, the
+  credential file owned by `connector`, and a `connector.toml` with
+  an explicit loopback `cdp`), stop the hand-started connector and
+  Chromium and run, from a checkout of this repo:
+
+  ```sh
+  sudo BROWSER_BIN=/usr/bin/chromium ./deploy/agent-host/supervise.sh
+  ```
+
+  [`supervise.sh`](../deploy/agent-host/supervise.sh) writes
+  `browser.service` (that binary, headless, CDP on the loopback port
+  from `connector.toml`, as the `browser` user with its profile in
+  `/var/lib/browser/profile`) and the same
+  `kharon-agent-connector.service` `provision-connector.sh` writes,
+  then enables and starts both. Each restarts on any exit and at
+  boot. The script installs no package and never reads, copies or
+  changes the credential or the config: it reads `connector.toml`
+  only for the port, and the credential file only for its owner and
+  mode. It refuses, and changes nothing, when the credential file is
+  not `connector`'s at mode `0400` or `0600`, when `connector.toml`
+  names no loopback `cdp` or `cdp_url`, when the browser's managed
+  policy is missing, or when a connector or a CDP listener is still
+  running outside the two units (two connectors for one agent evict
+  each other, #281). The script's header lists the options:
+  `BROWSER_USER` and `USER_DATA_DIR` (the profile directory's parent
+  must be that user's, mode `0700`, and outside `/home`),
+  `BROWSER_ARGS` (for example `--no-sandbox`), `POLICY_DIR` for a
+  browser whose policy directory the script can't tell from its
+  path, and `SKIP_BROWSER=1` to write only the connector unit when
+  the runtime already supervises the browser. A new profile
+  directory starts empty: anything signed in on the hand-started
+  browser's profile stays there.
+- **Hermes's discovery preset** (no `cdp` in `connector.toml`).
+  Hermes launches and owns the browser. Supervise only the connector,
+  as Hermes's user (see
+  [Hermes discovery and the connector user](#hermes-discovery-and-the-connector-user)).
+  The script refuses this case.
+- **No systemd** (a container or a hosted runtime). Use the runtime's
+  own restart policy for both processes, with the connector run as
+  `--config /etc/kharon-connector/connector.toml` and no other
+  arguments. Check after the runtime's first restart that both came
+  back.
+
+Check it once with a reboot. When the host is back,
+`systemctl is-active browser.service kharon-agent-connector.service`
+reads `active` twice, `journalctl -u kharon-agent-connector -b` shows
+`authenticated`, and kharond logs `agent connector attached`. Don't
+use `--check` as the probe: a successful check replaces the live
+session.
 
 ### What a root agent costs (G1)
 

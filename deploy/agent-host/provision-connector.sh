@@ -184,7 +184,8 @@ ExecStart=/usr/bin/chromium --headless=new \\
     --user-data-dir=/var/lib/browser/profile \\
     --no-first-run --no-default-browser-check --password-store=basic \\
     about:blank
-Restart=on-failure
+Restart=always
+RestartSec=3
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes

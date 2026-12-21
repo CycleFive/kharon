@@ -156,7 +156,23 @@ Do these in order and post each result on the run's issue.
 1. **Lothrop's go.** kharon-407 is a live system, so a run starts only
    after his go in #needs-lothrop (team protocol rule 2). The redeploy
    is part of the run.
-2. **Redeploy** from master at the commit the run pins. In the
+2. **The agent host's connector is up**, before the redeploy. On the
+   agent host,
+   `systemctl is-enabled browser.service kharon-agent-connector.service`
+   reads `enabled` twice and
+   `systemctl is-active browser.service kharon-agent-connector.service`
+   reads `active` twice, and
+   `journalctl -u kharon-agent-connector -n 20` shows `authenticated`
+   since the unit's last start. A unit that is missing or `disabled`
+   means the host was set up by hand and won't come back after a
+   reboot: run
+   [`deploy/agent-host/supervise.sh`](../deploy/agent-host/supervise.sh)
+   there first
+   ([Keeping it running after a reboot](agent-runtime-setup.md#keeping-it-running-after-a-reboot)).
+   Don't probe with `kharon-agent-connector --check`: it replaces the
+   live session. An agent-host reboot nobody followed up is what cost
+   #440 19.5 minutes at the doctor step (#460).
+3. **Redeploy** from master at the commit the run pins. In the
    instance's checkout, check out that commit, then
    `docker compose build kharon` and `docker compose up -d kharon`.
    Name the service, so only the kharon container is recreated: a bare
@@ -166,15 +182,15 @@ Do these in order and post each result on the run's issue.
    `docker compose down -v`, and never delete or replace the volume.
    It holds kharond's state, including the audit log and the teach
    registry.
-3. **Record** the commit and the new image id (for example
+4. **Record** the commit and the new image id (for example
    `docker compose images kharon`) in the run's evidence.
-4. **`kharon doctor` passes 6/6**, `agent attached` included:
+5. **`kharon doctor` passes 6/6**, `agent attached` included:
    `docker compose exec kharon kharon doctor`. Run the container's
    binary, which matches the redeployed commit; a `kharon` CLI on the
    host may be an older build. If `agent attached` fails, the agent
    host's connector has to reattach to the new daemon first. Nothing
    else starts until doctor reads `6 passed, 0 failed`.
-5. **List the teach registry** with
+6. **List the teach registry** with
    `docker compose exec kharon kharon teach list` and post it
    verbatim. Methods stay in the registry between runs on purpose (the
    OpenStreetMap method from #422 part B is one). A method the run

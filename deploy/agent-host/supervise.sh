@@ -226,12 +226,15 @@ else
     systemctl enable -q "$BROWSER_UNIT" "$CONNECTOR_UNIT"
     systemctl restart "$BROWSER_UNIT"
     # Wait for CDP, so the connector's first dial finds the browser.
+    cdp_up=0
     for _ in $(seq 1 30); do
         if (exec 3<>"/dev/tcp/127.0.0.1/$CDP_PORT") 2>/dev/null; then
+            cdp_up=1
             break
         fi
         sleep 1
     done
+    [ "$cdp_up" = 1 ] || die "$BROWSER_UNIT started but CDP never opened on 127.0.0.1:$CDP_PORT in 30s (journalctl -u $BROWSER_UNIT)"
     systemctl restart "$CONNECTOR_UNIT"
 fi
 

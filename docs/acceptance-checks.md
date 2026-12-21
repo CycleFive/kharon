@@ -156,22 +156,33 @@ Do these in order and post each result on the run's issue.
 1. **Lothrop's go.** kharon-407 is a live system, so a run starts only
    after his go in #needs-lothrop (team protocol rule 2). The redeploy
    is part of the run.
-2. **The agent host's connector is up**, before the redeploy. On the
-   agent host,
-   `systemctl is-enabled browser.service kharon-agent-connector.service`
-   reads `enabled` twice and
-   `systemctl is-active browser.service kharon-agent-connector.service`
-   reads `active` twice, and
-   `journalctl -u kharon-agent-connector -n 20` shows `authenticated`
-   since the unit's last start. A unit that is missing or `disabled`
-   means the host was set up by hand and won't come back after a
-   reboot: run
-   [`deploy/agent-host/supervise.sh`](../deploy/agent-host/supervise.sh)
-   there first
-   ([Keeping it running after a reboot](agent-runtime-setup.md#keeping-it-running-after-a-reboot)).
-   Don't probe with `kharon-agent-connector --check`: it replaces the
-   live session. An agent-host reboot nobody followed up is what cost
-   #440 19.5 minutes at the doctor step (#460).
+2. **The agent host's connector is up**, before the redeploy.
+   - **With systemd** (a host set up by `provision-connector.sh` or
+     `supervise.sh`):
+     `systemctl is-enabled browser.service kharon-agent-connector.service`
+     reads `enabled` twice and
+     `systemctl is-active browser.service kharon-agent-connector.service`
+     reads `active` twice, and
+     `journalctl -u kharon-agent-connector -n 20` shows `authenticated`
+     since the unit's last start. A unit that is missing or `disabled`
+     means the host was set up by hand and won't come back after a
+     reboot: run
+     [`deploy/agent-host/supervise.sh`](../deploy/agent-host/supervise.sh)
+     there first
+     ([Keeping it running after a reboot](agent-runtime-setup.md#keeping-it-running-after-a-reboot)).
+   - **Without systemd** (a container or hosted runtime, like the
+     agent host behind kharon-407; `/run/systemd/system` is absent and
+     `supervise.sh` refuses there): check that headless Chromium and
+     `kharon-agent-connector` are both running (for example
+     `pgrep -af 'chromium|kharon-agent-connector'`) and that the
+     connector's log shows `authenticated` since its last start. If
+     the host or container restarted since the last run, restart both
+     under the runtime's own supervisor first, browser before
+     connector, and check again.
+
+   Either way, don't probe with `kharon-agent-connector --check`: it
+   replaces the live session. An agent-host reboot nobody followed up
+   is what cost #440 19.5 minutes at the doctor step (#460).
 3. **Redeploy** from master at the commit the run pins. In the
    instance's checkout, check out that commit, then
    `docker compose build kharon` and `docker compose up -d kharon`.

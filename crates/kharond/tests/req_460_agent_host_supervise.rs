@@ -192,6 +192,8 @@ fn req_460_docs_point_at_supervise_and_the_before_run_check() {
         "kharon-agent-connector.service",
         "browser.service",
         "deploy/agent-host/supervise.sh",
+        "Without systemd",
+        "authenticated",
     ] {
         assert!(before.contains(needle), "before-run rules lack {needle}");
     }

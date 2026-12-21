@@ -46,3 +46,4 @@ jobs:
           path: |
             ${{ runner.temp }}/req_dep_005/console.log
             ${{ runner.temp }}/req_dep_005/provision.log
+          if-no-files-found: ignore

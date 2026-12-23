@@ -27,6 +27,15 @@ the Vaultwarden Admin API, and the customer registers with
 - Acceptance checks name kharon-407 as the standing dev/test
   instance (#428, #457).
 
+Two M6 fixes merged in time for this release:
+
+- The owner UI's password-key check wipes its parsed copy of the
+  request body on every path out of the check (#416, #468).
+- `deploy/agent-host/supervise.sh` puts a hand-started Chromium and
+  connector under systemd, so both restart on failure and at boot.
+  `provision-connector.sh` now restarts Chromium on any exit, not
+  only on failure (#460, #469).
+
 Workspace crates stay unpublished at 0.0.0. The version is the git
 tag.
 

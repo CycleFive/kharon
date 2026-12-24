@@ -44,7 +44,8 @@ pub struct AdminOrg {
     /// Organization id.
     pub id: String,
     /// Membership type. `0` is Owner (1.37.5 `MembershipType`).
-    #[serde(rename = "type", default)]
+    /// Required: a missing `type` must not default to Owner (`0`).
+    #[serde(rename = "type")]
     pub membership_type: i32,
 }
 

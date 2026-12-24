@@ -129,9 +129,15 @@ Order, on the operator host:
    and appends the ledger. Hand the address to the customer out of band.
 3. The customer runs `kharon provision --server <url> --email <address> --api-key-out ./api-key.json`.
    The server URL is `https`, or `http` only for a loopback host.
-   The password is printed once, on that terminal. The API key file
+   The password is printed once, on that terminal. The command also
+   prints the organization id and the collection id. The API key file
    is mode 0600. They then add logins in the web vault (step 7 of the
    design) and hand the key file and the address back (step 5 above).
+   The bundled Vaultwarden web vault requires an `https` origin, even
+   when the browser reaches it over a localhost SSH forward. Plain
+   `http://127.0.0.1` is refused. Put a TLS front on loopback (a
+   self-signed certificate is enough for that sign-in) and open the
+   vault at that `https` URL.
    If that command prints the password and then fails after the
    account exists (organization, API key, or the sync check), keep
    that password. A later run prints a new one and stops with
@@ -147,11 +153,16 @@ Order, on the operator host:
    the organization recorded for that user, deletes the user, and
    checks the address is gone. The command refuses, and deletes
    nothing, when the address has no ledger row (`unknown_user`), when
-   the row has no organization id (`org_unrecorded`), or when the user
-   has a confirmed organization that is not that recorded one, including
-   one another tenant's row already records (`tenant_foreign_org`).
-   Reconcile records an organization id only for a membership of type
-   Owner that no other row already holds. A second run is a no-op. Ciphertext stays in snapshots
+   the row has no organization id and the user still has a confirmed
+   organization (`org_unrecorded`), or when the user has a confirmed
+   organization that is not that recorded one, including one another
+   tenant's row already records (`tenant_foreign_org`). When the row
+   has no organization id and the user has no confirmed organization
+   (registration succeeded and organization creation did not), the
+   command disables and deletes the user. Reconcile records an
+   organization id only for a membership of type Owner that no other
+   row already holds and that no other instance user is a confirmed
+   member of. A second run is a no-op. Ciphertext stays in snapshots
    until `backup_retention` expires. Say that retention in the
    customer terms. The server URL follows the same rule as
    `kharon provision`: `https`, or `http` only for a loopback host.

@@ -23,5 +23,6 @@ serde_json = "1"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 toml = "1"
-url = "2"
 zeroize = { version = "1", features = ["derive"] }
+# Shared #188 server URL rule with `kharon provision` (#455).
+kharon-vaulturl = { path = "../kharon-vaulturl", version = "0.0.0" }

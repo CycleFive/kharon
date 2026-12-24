@@ -18,7 +18,7 @@ use crate::lifecycle::{
     self, DeleteOutcome, delete_tenant, expire_invites, invite_address, reconcile,
 };
 use crate::model::{
-    AdminApi, AdminUser, FindingCode, STATUS_ENABLED, STATUS_INVITED, SupportConfig,
+    AdminApi, AdminOrg, AdminUser, FindingCode, STATUS_ENABLED, STATUS_INVITED, SupportConfig,
 };
 use crate::preflight::{login_token_shape, preflight};
 use crate::{OpError, read_admin_token};
@@ -577,6 +577,190 @@ fn req_prv_007_reconcile_does_not_adopt_another_tenants_org_and_delete_does_not_
 }
 
 #[test]
+fn req_prv_006_admin_org_without_type_does_not_default_to_owner() {
+    let err = serde_json::from_str::<AdminOrg>(r#"{"id":"org-a"}"#).unwrap_err();
+    assert!(
+        err.to_string().contains("type"),
+        "missing type must fail to parse, got {err}"
+    );
+    let owner: AdminOrg = serde_json::from_str(r#"{"id":"org-a","type":0}"#).unwrap();
+    assert_eq!(owner.membership_type, crate::model::MEMBERSHIP_OWNER);
+}
+
+#[test]
+fn req_prv_007_reconcile_does_not_adopt_a_user_membership() {
+    let stamp = now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let guest = row(
+        "t-b",
+        "user-b",
+        "k-b@tenants.example",
+        &stamp,
+        TenantStatus::Invited,
+    );
+    let mut ledger = Ledger {
+        version: 1,
+        tenants: vec![guest],
+    };
+    let mut guest_user = lifecycle::user(
+        "user-b",
+        "k-b@tenants.example",
+        STATUS_ENABLED,
+        true,
+        &["org-a"],
+    );
+    // Vaultwarden 1.37.5 `MembershipType::User`.
+    guest_user.organizations[0].membership_type = 2;
+    let mut mock = Mock {
+        users: vec![guest_user],
+        calls: Vec::new(),
+    };
+    let findings = reconcile(
+        &mut mock,
+        &mut ledger,
+        now(),
+        Duration::from_secs(24 * 60 * 60),
+        Duration::from_secs(60 * 60),
+    )
+    .unwrap();
+    assert!(findings.iter().any(|finding| {
+        finding.code == FindingCode::TenantForeignOrg && finding.user_id == "user-b"
+    }));
+    assert_eq!(ledger.tenants[0].org_id, None);
+    assert_eq!(ledger.tenants[0].status, TenantStatus::Invited);
+}
+
+#[test]
+fn req_prv_007_reconcile_does_not_adopt_an_org_another_user_already_belongs_to() {
+    let stamp = now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    // B is listed first so a ledger-only check would let B claim org-a
+    // before A is recorded. Neither row has an org id yet.
+    let guest = row(
+        "t-b",
+        "user-b",
+        "k-b@tenants.example",
+        &stamp,
+        TenantStatus::Invited,
+    );
+    let owner = row(
+        "t-a",
+        "user-a",
+        "k-a@tenants.example",
+        &stamp,
+        TenantStatus::Invited,
+    );
+    let mut ledger = Ledger {
+        version: 1,
+        tenants: vec![guest, owner],
+    };
+    let mut mock = Mock {
+        users: vec![
+            lifecycle::user(
+                "user-a",
+                "k-a@tenants.example",
+                STATUS_ENABLED,
+                true,
+                &["org-a"],
+            ),
+            lifecycle::user(
+                "user-b",
+                "k-b@tenants.example",
+                STATUS_ENABLED,
+                true,
+                &["org-a"],
+            ),
+        ],
+        calls: Vec::new(),
+    };
+    let findings = reconcile(
+        &mut mock,
+        &mut ledger,
+        now(),
+        Duration::from_secs(24 * 60 * 60),
+        Duration::from_secs(60 * 60),
+    )
+    .unwrap();
+    assert!(findings.iter().any(|finding| {
+        finding.code == FindingCode::TenantForeignOrg && finding.user_id == "user-b"
+    }));
+    assert!(findings.iter().any(|finding| {
+        finding.code == FindingCode::TenantForeignOrg && finding.user_id == "user-a"
+    }));
+    assert_eq!(ledger.tenants[0].org_id, None);
+    assert_eq!(ledger.tenants[1].org_id, None);
+}
+
+#[test]
+fn req_prv_007_delete_removes_a_failed_provision_user_with_no_org() {
+    let tenant = row(
+        "t",
+        "u",
+        "k-u@tenants.example",
+        &now()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap(),
+        TenantStatus::Invited,
+    );
+    let mut ledger = Ledger {
+        version: 1,
+        tenants: vec![tenant],
+    };
+    let mut mock = Mock {
+        users: vec![lifecycle::user(
+            "u",
+            "k-u@tenants.example",
+            STATUS_ENABLED,
+            true,
+            &[],
+        )],
+        calls: Vec::new(),
+    };
+    let outcome = delete_tenant(&mut mock, &mut ledger, "k-u@tenants.example", now()).unwrap();
+    assert_eq!(outcome, DeleteOutcome::Deleted);
+    assert_eq!(
+        mock.calls,
+        vec!["disable:u".to_owned(), "delete_user:u".to_owned()]
+    );
+    assert!(mock.users.is_empty());
+    assert_eq!(ledger.tenants[0].status, TenantStatus::Deleted);
+}
+
+#[test]
+fn req_prv_007_delete_refuses_org_unrecorded_when_the_user_has_an_org() {
+    let tenant = row(
+        "t",
+        "u",
+        "k-u@tenants.example",
+        &now()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap(),
+        TenantStatus::Invited,
+    );
+    let mut ledger = Ledger {
+        version: 1,
+        tenants: vec![tenant],
+    };
+    let mut mock = Mock {
+        users: vec![lifecycle::user(
+            "u",
+            "k-u@tenants.example",
+            STATUS_ENABLED,
+            true,
+            &["org-u"],
+        )],
+        calls: Vec::new(),
+    };
+    let err = delete_tenant(&mut mock, &mut ledger, "k-u@tenants.example", now()).unwrap_err();
+    assert_eq!(err.to_string(), "org_unrecorded");
+    assert!(mock.calls.is_empty());
+    assert_eq!(mock.users.len(), 1);
+    assert_eq!(ledger.tenants[0].status, TenantStatus::Invited);
+}
+
+#[test]
 fn req_prv_006_delete_refuses_a_user_the_ledger_never_recorded() {
     let mut ledger = Ledger::default();
     let mut mock = Mock {
@@ -628,6 +812,7 @@ fn req_prv_001_token_file_perms_and_broker_tree_excludes_the_operator() {
     let kharond = include_str!("../../kharond/Cargo.toml");
     assert!(!kharond.contains("kharon-operator"));
     assert!(!kharond.contains("kharon-vwkeygen"));
+    assert!(!kharond.contains("kharon-vaulturl"));
     let cli = include_str!("../../kharon-cli/Cargo.toml");
     assert!(!cli.contains("kharon-operator"));
 }

@@ -53,6 +53,8 @@ pub struct Provisioned {
     pub user_id: String,
     /// Organization id from `POST /api/organizations`.
     pub org_id: String,
+    /// First collection id, from the sync that confirmed the name.
+    pub collection_id: String,
     /// Personal API key (`apiKey`). Zeroized on drop.
     pub api_key: Zeroizing<String>,
     /// `user.<uuid>`, the `client_id` setup expects.
@@ -64,6 +66,7 @@ impl fmt::Debug for Provisioned {
         f.debug_struct("Provisioned")
             .field("user_id", &self.user_id)
             .field("org_id", &self.org_id)
+            .field("collection_id", &self.collection_id)
             .field("client_id", &self.client_id)
             .field("api_key", &"<redacted>")
             .finish()
@@ -91,11 +94,12 @@ pub fn register(
         create_collection(&access, &org_id, enc, http)?;
     }
     let api_key = mint_api_key(material, &access, http)?;
-    check_sync(material, &access, http)?;
+    let collection_id = check_sync(material, &access, http)?;
     let client_id = format!("user.{user_id}");
     Ok(Provisioned {
         user_id,
         org_id,
+        collection_id,
         api_key,
         client_id,
     })
@@ -382,7 +386,7 @@ fn check_sync(
     material: &AccountMaterial,
     access: &str,
     http: &mut dyn VaultHttp,
-) -> Result<(), ProvisionError> {
+) -> Result<String, ProvisionError> {
     let response = http.exchange(&VaultRequest {
         method: "GET",
         path: "/api/sync",
@@ -416,6 +420,7 @@ fn check_sync(
     }
     #[derive(Deserialize)]
     struct Collection {
+        id: Option<String>,
         name: Option<String>,
     }
     let sync: SyncView =
@@ -434,22 +439,21 @@ fn check_sync(
     let org_key = kharon_bwcrypto::SymmetricKey::from_slice(&org_key_bytes)
         .map_err(|_| ProvisionError::SyncCheck("org_key_unwrap"))?;
     let want = material.collection_name.as_bytes();
-    let found = sync.collections.iter().any(|c| {
-        let Some(name) = c.name.as_deref() else {
-            return false;
-        };
-        let Ok(parsed) = EncString::parse(name) else {
-            return false;
-        };
-        decrypt_item_field(&parsed, &org_key, None)
-            .map(|pt| pt.as_slice() == want)
-            .unwrap_or(false)
-    });
-    if found {
-        Ok(())
-    } else {
-        Err(ProvisionError::SyncCheck("collection_name"))
-    }
+    sync.collections
+        .iter()
+        .find_map(|c| {
+            let name = c.name.as_deref()?;
+            let parsed = EncString::parse(name).ok()?;
+            let matches = decrypt_item_field(&parsed, &org_key, None)
+                .map(|pt| pt.as_slice() == want)
+                .unwrap_or(false);
+            if matches {
+                c.id.clone().filter(|id| !id.is_empty())
+            } else {
+                None
+            }
+        })
+        .ok_or(ProvisionError::SyncCheck("collection_name"))
 }
 
 /// Lowercase the first character of every object key so PascalCase and

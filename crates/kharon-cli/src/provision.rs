@@ -111,6 +111,7 @@ pub fn command(args: &ProvisionArgs) -> ExitCode {
     println!("wrote {}", args.api_key_out.display());
     println!("email {}", material.email());
     println!("organization {}", done.org_id);
+    println!("collection {}", done.collection_id);
     ExitCode::SUCCESS
 }
 
@@ -166,25 +167,12 @@ pub(crate) fn write_api_key(
 
 /// `https` anywhere, or `http` only for a loopback host. Cleartext to
 /// any other host is refused (#188): the auth hash and the API key
-/// travel on this connection.
+/// travel on this connection. The rule lives in `kharon-vaulturl`.
 pub(crate) fn normalize_server(server: &str) -> Result<String, ProvisionError> {
-    let server = server.trim().trim_end_matches('/').to_owned();
-    let url = url::Url::parse(&server).map_err(|_| ProvisionError::Transport)?;
-    match url.scheme() {
-        "https" => Ok(server),
-        "http" if host_is_loopback(&url) => Ok(server),
-        "http" => Err(ProvisionError::CleartextServer),
-        _ => Err(ProvisionError::Transport),
-    }
-}
-
-fn host_is_loopback(url: &url::Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain("localhost")) => true,
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        _ => false,
-    }
+    kharon_vaulturl::normalize_server(server).map_err(|e| match e {
+        kharon_vaulturl::ServerUrlError::Cleartext => ProvisionError::CleartextServer,
+        kharon_vaulturl::ServerUrlError::Invalid => ProvisionError::Transport,
+    })
 }
 
 struct VaultClient {
@@ -282,14 +270,6 @@ mod tests {
         assert_eq!(
             normalize_server("https://vault.example").unwrap(),
             "https://vault.example"
-        );
-        assert_eq!(
-            normalize_server("http://127.0.0.1:8080").unwrap(),
-            "http://127.0.0.1:8080"
-        );
-        assert_eq!(
-            normalize_server("http://localhost").unwrap(),
-            "http://localhost"
         );
         assert_eq!(normalize_server("http://[::1]").unwrap(), "http://[::1]");
     }

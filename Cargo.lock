@@ -1100,6 +1100,7 @@ dependencies = [
  "kharon-agent-connector",
  "kharon-connector",
  "kharon-recording",
+ "kharon-vaulturl",
  "kharon-vwkeygen",
  "kharond",
  "rcgen",
@@ -1141,6 +1142,7 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "getrandom 0.2.17",
+ "kharon-vaulturl",
  "reqwest",
  "rustls",
  "rustls-native-certs",
@@ -1149,7 +1151,6 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "toml",
- "url",
  "zeroize",
 ]
 
@@ -1189,6 +1190,13 @@ dependencies = [
  "tokio-tungstenite",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "kharon-vaulturl"
+version = "0.0.0"
+dependencies = [
+ "url",
 ]
 
 [[package]]

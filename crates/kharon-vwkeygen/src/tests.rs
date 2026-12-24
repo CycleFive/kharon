@@ -168,6 +168,7 @@ fn req_prv_004_never_fetches_a_public_key_and_wraps_to_the_local_one() {
     );
     assert_eq!(done.client_id, "user.11111111-2222-3333-4444-555555555555");
     assert_eq!(done.org_id, "org-1");
+    assert_eq!(done.collection_id, "col-1");
     let org = script
         .calls
         .iter()

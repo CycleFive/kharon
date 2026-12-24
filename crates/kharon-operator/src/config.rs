@@ -88,25 +88,13 @@ fn names_admin_token(value: &toml::Value) -> bool {
 /// `https` anywhere, or `http` only when the host is loopback
 /// (`localhost`, `127.0.0.0/8`, `::1`). Cleartext to any other host
 /// is refused: the admin token and the customer's auth hash must not
-/// cross the network in the clear (#188).
+/// cross the network in the clear (#188). The rule lives in
+/// `kharon-vaulturl`.
 pub(crate) fn normalize_server(server: &str) -> Result<String, OpError> {
-    let server = server.trim().trim_end_matches('/').to_owned();
-    let url = url::Url::parse(&server).map_err(|_| OpError::Config)?;
-    match url.scheme() {
-        "https" => Ok(server),
-        "http" if host_is_loopback(&url) => Ok(server),
-        "http" => Err(OpError::CleartextServer),
-        _ => Err(OpError::Config),
-    }
-}
-
-fn host_is_loopback(url: &url::Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain("localhost")) => true,
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        _ => false,
-    }
+    kharon_vaulturl::normalize_server(server).map_err(|e| match e {
+        kharon_vaulturl::ServerUrlError::Cleartext => OpError::CleartextServer,
+        kharon_vaulturl::ServerUrlError::Invalid => OpError::Config,
+    })
 }
 
 pub(crate) fn parse_duration(text: &str) -> Option<Duration> {

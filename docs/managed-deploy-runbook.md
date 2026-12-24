@@ -158,7 +158,8 @@ Order, on the operator host:
    organization that is not that recorded one, including one another
    tenant's row already records (`tenant_foreign_org`). When the row
    has no organization id and the user has no confirmed organization
-   (registration succeeded and organization creation did not), the
+   (registration succeeded and organization creation did not, or the
+   invite never registered: `_status` 1 and no organizations), the
    command disables and deletes the user. Reconcile records an
    organization id only for a membership of type Owner that no other
    row already holds and that no other instance user is a confirmed

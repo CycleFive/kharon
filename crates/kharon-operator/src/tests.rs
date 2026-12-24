@@ -565,6 +565,10 @@ fn req_prv_007_reconcile_does_not_adopt_another_tenants_org_and_delete_does_not_
     assert!(findings.iter().any(|finding| {
         finding.code == FindingCode::TenantForeignOrg && finding.user_id == "user-b"
     }));
+    assert!(
+        findings.iter().all(|finding| finding.user_id != "user-a"),
+        "already-registered tenant A must not be paged when B joins org-a: {findings:?}"
+    );
     assert_eq!(ledger.tenants[1].org_id, None);
     assert_eq!(ledger.tenants[0].org_id.as_deref(), Some("org-a"));
     let err = delete_tenant(&mut mock, &mut ledger, "k-b@tenants.example", now()).unwrap_err();
@@ -585,6 +589,23 @@ fn req_prv_006_admin_org_without_type_does_not_default_to_owner() {
     );
     let owner: AdminOrg = serde_json::from_str(r#"{"id":"org-a","type":0}"#).unwrap();
     assert_eq!(owner.membership_type, crate::model::MEMBERSHIP_OWNER);
+}
+
+#[test]
+fn req_prv_006_admin_user_without_organizations_does_not_default_to_empty() {
+    let err = serde_json::from_str::<AdminUser>(
+        r#"{"id":"u","email":"k@tenants.example","_status":0,"userEnabled":true}"#,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("organizations"),
+        "missing organizations must fail to parse, got {err}"
+    );
+    let user: AdminUser = serde_json::from_str(
+        r#"{"id":"u","email":"k@tenants.example","_status":0,"userEnabled":true,"organizations":[]}"#,
+    )
+    .unwrap();
+    assert!(user.organizations.is_empty());
 }
 
 #[test]

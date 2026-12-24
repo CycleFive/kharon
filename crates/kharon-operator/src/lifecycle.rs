@@ -157,6 +157,8 @@ pub fn reconcile(
 /// The instance-user check closes the reconcile ordering race: the
 /// first row processed must not claim an org another user already
 /// belongs to, even when no ledger row has recorded it yet.
+/// Once this row already records `only.id`, the instance-user check
+/// is skipped so a later member of that org does not page the owner.
 fn own_org(
     orgs: &[crate::model::AdminOrg],
     ledger: &Ledger,
@@ -172,9 +174,13 @@ fn own_org(
     let held_by_other_row = ledger.tenants.iter().any(|tenant| {
         tenant.user_id != user_id && tenant.org_id.as_deref() == Some(only.id.as_str())
     });
-    let held_by_other_user = users
-        .iter()
-        .any(|user| user.id != user_id && user.organizations.iter().any(|org| org.id == only.id));
+    let already_recorded = ledger.tenants.iter().any(|tenant| {
+        tenant.user_id == user_id && tenant.org_id.as_deref() == Some(only.id.as_str())
+    });
+    let held_by_other_user = !already_recorded
+        && users.iter().any(|user| {
+            user.id != user_id && user.organizations.iter().any(|org| org.id == only.id)
+        });
     if held_by_other_row || held_by_other_user {
         None
     } else {
@@ -245,8 +251,9 @@ pub fn expire_invites(
 
 /// Disable, delete this row's recorded org, delete the user, require 404.
 /// No ledger row is `unknown_user`. No recorded org is `org_unrecorded`,
-/// unless the user has no confirmed organization at all: that is a
-/// failed provision after registration, and the user may be deleted.
+/// unless the user has no confirmed organization at all: a failed
+/// provision after registration, or an invite that never registered
+/// (`_status` 1, no orgs). In those cases the user may be deleted.
 /// An org also recorded on another row, or any other confirmed org, is
 /// `tenant_foreign_org`. None of those refusals delete anything.
 /// A by-mail 404 for a known row does none of those calls.
@@ -297,8 +304,10 @@ pub fn delete_tenant(
     Ok(DeleteOutcome::Deleted)
 }
 
-/// Failed provision: the ledger row has no org and the user has none
-/// confirmed. Disable, delete the user, require 404. No org delete.
+/// No-org delete: the ledger row has no org and the user has none
+/// confirmed. That covers a failed provision after registration and
+/// an invite that never registered (`_status` 1, no orgs). Disable,
+/// delete the user, require 404. No org delete.
 fn delete_user_only(
     admin: &mut dyn AdminApi,
     ledger: &mut Ledger,

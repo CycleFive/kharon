@@ -34,7 +34,9 @@ pub struct AdminUser {
     pub user_enabled: bool,
     /// Confirmed memberships. `id` is the organization id
     /// (`Membership::to_json` stores `org_uuid` there).
-    #[serde(default)]
+    /// Required: a missing `organizations` must not default to empty,
+    /// or `delete-tenant` would treat a truncated response as a
+    /// no-org account and delete the user.
     pub organizations: Vec<AdminOrg>,
 }
 
@@ -44,7 +46,8 @@ pub struct AdminOrg {
     /// Organization id.
     pub id: String,
     /// Membership type. `0` is Owner (1.37.5 `MembershipType`).
-    #[serde(rename = "type", default)]
+    /// Required: a missing `type` must not default to Owner (`0`).
+    #[serde(rename = "type")]
     pub membership_type: i32,
 }
 

@@ -134,7 +134,7 @@ pub fn reconcile(
                     address: address.clone(),
                 });
             }
-            match own_org(&user.organizations, ledger, &user_id) {
+            match own_org(&user.organizations, ledger, &user_id, &users) {
                 Some(org_id) if user.user_enabled => {
                     ledger.tenants[index].status = TenantStatus::Registered;
                     ledger.tenants[index].org_id = Some(org_id);
@@ -152,18 +152,36 @@ pub fn reconcile(
 }
 
 /// The one confirmed org this user owns, when no other ledger row
-/// already records that org id. Anything else is not this tenant's org.
-fn own_org(orgs: &[crate::model::AdminOrg], ledger: &Ledger, user_id: &str) -> Option<String> {
+/// already records that org id and no other instance user is a
+/// confirmed member of it. Anything else is not this tenant's org.
+/// The instance-user check closes the reconcile ordering race: the
+/// first row processed must not claim an org another user already
+/// belongs to, even when no ledger row has recorded it yet.
+/// Once this row already records `only.id`, the instance-user check
+/// is skipped so a later member of that org does not page the owner.
+fn own_org(
+    orgs: &[crate::model::AdminOrg],
+    ledger: &Ledger,
+    user_id: &str,
+    users: &[crate::model::AdminUser],
+) -> Option<String> {
     let [only] = orgs else {
         return None;
     };
     if only.membership_type != crate::model::MEMBERSHIP_OWNER {
         return None;
     }
-    let held_by_other = ledger.tenants.iter().any(|tenant| {
+    let held_by_other_row = ledger.tenants.iter().any(|tenant| {
         tenant.user_id != user_id && tenant.org_id.as_deref() == Some(only.id.as_str())
     });
-    if held_by_other {
+    let already_recorded = ledger.tenants.iter().any(|tenant| {
+        tenant.user_id == user_id && tenant.org_id.as_deref() == Some(only.id.as_str())
+    });
+    let held_by_other_user = !already_recorded
+        && users.iter().any(|user| {
+            user.id != user_id && user.organizations.iter().any(|org| org.id == only.id)
+        });
+    if held_by_other_row || held_by_other_user {
         None
     } else {
         Some(only.id.clone())
@@ -183,6 +201,7 @@ pub fn expire_invites(
     now: OffsetDateTime,
     invite_bound: std::time::Duration,
 ) -> Result<Vec<ExpiryEvent>, OpError> {
+    let users = admin.users()?;
     let mut events = Vec::new();
     for index in 0..ledger.tenants.len() {
         if ledger.tenants[index].status != TenantStatus::Invited {
@@ -218,7 +237,7 @@ pub fn expire_invites(
                 // Do not record an org another row already holds, or a
                 // membership that is not Owner.
                 if user.status == STATUS_ENABLED {
-                    let org_id = own_org(&user.organizations, ledger, &user_id);
+                    let org_id = own_org(&user.organizations, ledger, &user_id, &users);
                     ledger.tenants[index].status = TenantStatus::Registered;
                     if let Some(org_id) = org_id {
                         ledger.tenants[index].org_id = Some(org_id);
@@ -231,7 +250,10 @@ pub fn expire_invites(
 }
 
 /// Disable, delete this row's recorded org, delete the user, require 404.
-/// No ledger row is `unknown_user`. No recorded org is `org_unrecorded`.
+/// No ledger row is `unknown_user`. No recorded org is `org_unrecorded`,
+/// unless the user has no confirmed organization at all: a failed
+/// provision after registration, or an invite that never registered
+/// (`_status` 1, no orgs). In those cases the user may be deleted.
 /// An org also recorded on another row, or any other confirmed org, is
 /// `tenant_foreign_org`. None of those refusals delete anything.
 /// A by-mail 404 for a known row does none of those calls.
@@ -259,6 +281,9 @@ pub fn delete_tenant(
         return Err(OpError::UserIdMismatch);
     }
     let Some(org_id) = recorded_org else {
+        if user.organizations.is_empty() {
+            return delete_user_only(admin, ledger, address, &user.id, now);
+        }
         return Err(OpError::OrgUnrecorded);
     };
     let shared = ledger.tenants.iter().any(|tenant| {
@@ -272,6 +297,26 @@ pub fn delete_tenant(
         admin.delete_org(&org_id)?;
     }
     admin.delete_user(&user.id)?;
+    if admin.user_by_mail(address)?.is_some() {
+        return Err(OpError::DeleteIncomplete);
+    }
+    close_deleted(ledger, address, now)?;
+    Ok(DeleteOutcome::Deleted)
+}
+
+/// No-org delete: the ledger row has no org and the user has none
+/// confirmed. That covers a failed provision after registration and
+/// an invite that never registered (`_status` 1, no orgs). Disable,
+/// delete the user, require 404. No org delete.
+fn delete_user_only(
+    admin: &mut dyn AdminApi,
+    ledger: &mut Ledger,
+    address: &str,
+    user_id: &str,
+    now: OffsetDateTime,
+) -> Result<DeleteOutcome, OpError> {
+    admin.disable_user(user_id)?;
+    admin.delete_user(user_id)?;
     if admin.user_by_mail(address)?.is_some() {
         return Err(OpError::DeleteIncomplete);
     }

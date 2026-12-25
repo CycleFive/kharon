@@ -91,8 +91,9 @@ pub enum OpError {
     /// This address has no ledger row. Nothing was deleted.
     #[error("unknown_user")]
     UnknownUser,
-    /// The ledger row has no organization id, so deletion will not guess
-    /// one. Nothing was deleted.
+    /// The ledger row has no organization id and the user still has a
+    /// confirmed organization, so deletion will not guess one. Nothing
+    /// was deleted. A user with no confirmed organization may be deleted.
     #[error("org_unrecorded")]
     OrgUnrecorded,
     /// By-mail returned a different user id than the ledger row.

@@ -1,0 +1,12 @@
+[package]
+name = "kharon-vaulturl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Shared `https` / loopback-`http` rule for the provision CLI and the
+# operator tool (#188). kharond does not depend on this crate.
+[dependencies]
+url = "2"

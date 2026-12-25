@@ -14,6 +14,9 @@ members = [
     # Operator binary (REQ-PRV-001). Not a dependency of kharond, and
     # not built into the broker image.
     "crates/kharon-operator",
+    # Shared vault URL rule for `kharon provision` and `kharon-operator`
+    # (#188, #455). kharond does not depend on this crate.
+    "crates/kharon-vaulturl",
 ]
 
 # SPEC §8 process hardening: a release build aborts on panic instead of

@@ -305,9 +305,18 @@ reconcile all succeeded, and the instance ended with one user, one
 organization, one collection and one owner membership. kharond then
 unlocked on the provisioned vault, and an agent fill of a test login
 returned `filled`. The run's logs held one value-free line for each
-grant decision and for the fill, and no secret values. The run did not
-cover `/admin` refused at a reverse proxy, invite expiry or tenant
-deletion.
+grant decision and for the fill, and no secret values.
+
+A second run on 2026-12-26
+([#461](https://github.com/CycleFive/kharon/issues/461), M6 exit
+criterion 4) passed on the same instance and covered what the first
+did not. A reverse proxy refused `/admin` from kharon's network and
+allowed it from the operator side. An invite left unregistered past its
+bound was deleted, and `kharon provision` was then refused for that
+address. `kharon-operator delete-tenant` removed a registered tenant and
+one that never registered, and the control tenant was unchanged. Broker
+and operator shared one host, so the proxy rule was tested by source
+network, not from a separate broker machine.
 
 ## Parked / not planned
 

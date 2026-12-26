@@ -1127,6 +1127,26 @@ impl Incoming {
     /// small allocation). Handlers parse the body before the wipe,
     /// on the accept path as well as the reject path.
     fn wipe_body(&mut self) {
+        // Zero the slice in place, not the `Vec`: `Vec::zeroize`
+        // also clears, and a buffer whose length survives the wipe
+        // is one a caller (or a test) can actually verify as wiped
+        // (Nyx, PR #476 review). The full allocation, spare
+        // capacity included, is wiped again on drop — see `Drop`.
+        self.body.as_mut_slice().zeroize();
+    }
+}
+
+impl Drop for Incoming {
+    /// Wipe the body buffer on drop (REQ-CRY-006, #467).
+    ///
+    /// The explicit `wipe_body` calls in `dispatch` and `handle`
+    /// zero the buffer as soon as routing is done, but they only
+    /// run if control reaches them: a cancelled `authorize_response`
+    /// await (client disconnect during the CIMD fetch) or a panic
+    /// in routing would skip them and drop the buffer unwiped.
+    /// `Vec::zeroize` here zeroes the whole allocation, spare
+    /// capacity included, before it is freed, on every exit path.
+    fn drop(&mut self) {
         self.body.zeroize();
     }
 }
@@ -3349,14 +3369,31 @@ mod tests {
         let cookie = ui.issue_session(&[]).split(';').next().unwrap().to_owned();
 
         // The reject path: a password key behind the owner gate.
+        // The verdict is asserted explicitly, not just the status:
+        // `BAD_REQUEST` alone also fires on `bad_request` (an
+        // unparseable body), which would prove nothing about the
+        // handler parsing the live canary before the wipe (Nyx,
+        // PR #476 review).
         let mut req = post(
             "/owner/approvals/approve",
             Some(&cookie),
             PUBLIC,
             r#"{"password":"CANARY-PASSWORD-467"}"#,
         );
+        let expected_len = req.body.len();
         let response = ui.dispatch(&mut req);
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let out = futures_body(response);
+        assert!(
+            out.contains("password_rejected") && !out.contains("CANARY-PASSWORD-467"),
+            "{out}"
+        );
+        assert_eq!(
+            req.body.len(),
+            expected_len,
+            "wipe must preserve the buffer length, or the all-zero check is vacuous"
+        );
+        assert!(!req.body.is_empty());
         assert!(
             req.body.iter().all(|&b| b == 0),
             "rejected body survived dispatch: {:?}",
@@ -3371,8 +3408,11 @@ mod tests {
             "https://sibling.example.com",
             r#"{"note":"CANARY-EARLY-467"}"#,
         );
+        let expected_len = req.body.len();
         let response = ui.dispatch(&mut req);
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(req.body.len(), expected_len);
+        assert!(!req.body.is_empty());
         assert!(
             req.body.iter().all(|&b| b == 0),
             "refused body survived dispatch: {:?}",
@@ -3387,8 +3427,11 @@ mod tests {
             PUBLIC,
             r#"{"note":"CANARY-ACCEPT-467"}"#,
         );
+        let expected_len = req.body.len();
         let response = ui.dispatch(&mut req);
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(req.body.len(), expected_len);
+        assert!(!req.body.is_empty());
         assert!(
             req.body.iter().all(|&b| b == 0),
             "accepted body survived dispatch: {:?}",

@@ -584,7 +584,7 @@ fn consent_page_signs_in_first_then_shows_plain_words() {
     let token = consent_token(&location.unwrap()).to_owned();
     let path = format!("/oauth/consent/{token}");
     let (status, page, location) =
-        body_of(ui.dispatch(incoming(Method::GET, &path, None, None, "")));
+        body_of(ui.dispatch(&mut incoming(Method::GET, &path, None, None, "")));
     assert_eq!(status, StatusCode::OK);
     assert!(location.is_none());
     assert!(page.contains("Sign in with a passkey"));
@@ -596,7 +596,7 @@ fn consent_page_signs_in_first_then_shows_plain_words() {
 
     let cookie = cookie_of(&ui.issue_session(&[0x11; 16]));
     let (status, page, _) =
-        body_of(ui.dispatch(incoming(Method::GET, &path, None, Some(&cookie), "")));
+        body_of(ui.dispatch(&mut incoming(Method::GET, &path, None, Some(&cookie), "")));
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains(CONNECT_NOTICE));
     assert!(page.contains("Connect a dashboard"));
@@ -606,7 +606,7 @@ fn consent_page_signs_in_first_then_shows_plain_words() {
     assert!(!page.to_ascii_lowercase().contains("innerhtml"));
 
     let view_body = json!({"pending": token}).to_string();
-    let (status, view, location) = body_of(ui.dispatch(incoming(
+    let (status, view, location) = body_of(ui.dispatch(&mut incoming(
         Method::POST,
         "/oauth/consent/view",
         None,
@@ -659,7 +659,7 @@ fn consent_view_names_the_dashboard_browser_only_when_the_grant_is_declared() {
         let token = consent_token(&location.unwrap()).to_owned();
         let cookie = cookie_of(&ui.issue_session(&[0x11; 16]));
         let view_body = json!({"pending": token}).to_string();
-        let (status, view, _) = body_of(ui.dispatch(incoming(
+        let (status, view, _) = body_of(ui.dispatch(&mut incoming(
             Method::POST,
             "/oauth/consent/view",
             None,
@@ -1056,7 +1056,7 @@ fn without_oauth_the_routes_are_unknown() {
         Arc::new(NoApprovals),
     )
     .unwrap();
-    let (status, _, location) = plain_body(ui.dispatch(incoming(
+    let (status, _, location) = plain_body(ui.dispatch(&mut incoming(
         Method::GET,
         "/oauth/authorize",
         Some(&valid_query("kharon:fill", "xyz")),
@@ -1081,7 +1081,7 @@ fn a_wrong_origin_does_not_approve() {
         &json!({"pending": token}).to_string(),
     );
     req.origin = Some("https://evil.example".into());
-    let (status, _, _) = body_of(ui.dispatch(req));
+    let (status, _, _) = body_of(ui.dispatch(&mut req));
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(ui.open_pending(&token, std::time::Instant::now()).is_some());
 }
@@ -1101,7 +1101,7 @@ fn post(
     cookie: &str,
     body: &str,
 ) -> (StatusCode, String, Option<String>) {
-    body_of(ui.dispatch(incoming(Method::POST, path, None, Some(cookie), body)))
+    body_of(ui.dispatch(&mut incoming(Method::POST, path, None, Some(cookie), body)))
 }
 
 fn options(ui: &OwnerUi, cookie: &str, token: &str) -> (String, String, String) {
@@ -1156,7 +1156,7 @@ fn cookie_of(set_cookie: &str) -> String {
 }
 
 fn sign_in(ui: &OwnerUi, auth: &mut SoftKey) -> String {
-    let (status, body, _) = plain_body(ui.dispatch(incoming(
+    let (status, body, _) = plain_body(ui.dispatch(&mut incoming(
         Method::POST,
         "/owner/login/options",
         None,
@@ -1168,7 +1168,7 @@ fn sign_in(ui: &OwnerUi, auth: &mut SoftKey) -> String {
     let ceremony = v["ceremony_id"].as_str().unwrap().to_owned();
     let challenge = v["publicKey"]["challenge"].as_str().unwrap().to_owned();
     let cred = auth.assertion(&challenge, ORIGIN, RP_ID);
-    let response = ui.dispatch(incoming(
+    let response = ui.dispatch(&mut incoming(
         Method::POST,
         "/owner/login/finish",
         None,

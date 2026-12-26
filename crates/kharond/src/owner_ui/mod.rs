@@ -122,7 +122,7 @@ use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tower_service::Service as TowerService;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use self::sealed::{Burn, Sealed};
 use self::store::PasskeyStore;
@@ -1060,7 +1060,7 @@ async fn handle(
         Ok(b) => b.to_vec(),
         Err(_) => return respond(StatusCode::PAYLOAD_TOO_LARGE, "bad_request", None),
     };
-    let incoming = Incoming {
+    let mut incoming = Incoming {
         method,
         path: path.clone(),
         cookie,
@@ -1076,11 +1076,17 @@ async fn handle(
     // the UI runs on the blocking pool, with the passkey store and the
     // vault lock.
     if path == "/oauth/authorize" {
-        return ui.authorize_response(&incoming).await;
+        let response = ui.authorize_response(&incoming).await;
+        incoming.wipe_body();
+        return response;
     }
     // Same guard as the Access refusal above: a dispatch already on
     // the pool finishes, and is counted, before shutdown drains.
-    let joined = on_blocking_pool(&state.in_flight, move || ui.dispatch(incoming)).await;
+    let joined = on_blocking_pool(&state.in_flight, move || {
+        let mut incoming = incoming;
+        ui.dispatch(&mut incoming)
+    })
+    .await;
     match joined {
         Ok(response) => response,
         Err(_) => respond(StatusCode::INTERNAL_SERVER_ERROR, "error", None),
@@ -1106,6 +1112,43 @@ struct Incoming {
     /// The request URI's query, without the leading `?`. Authorize
     /// reads it; other routes ignore it.
     query: Option<String>,
+}
+
+impl Incoming {
+    /// Zero the request body buffer in place (REQ-CRY-006, #467).
+    ///
+    /// The buffer is the raw first copy of the body: a refused
+    /// master password under a `password` key, or a secret under
+    /// any other key, sits in it verbatim. `dispatch` wipes it on
+    /// every path out, and `handle` wipes it after the authorize
+    /// call, so the copy dies with the request instead of lingering
+    /// in a freed heap allocation (the #411 mechanism: the
+    /// allocator overwrites only the first 16 bytes of a freed
+    /// small allocation). Handlers parse the body before the wipe,
+    /// on the accept path as well as the reject path.
+    fn wipe_body(&mut self) {
+        // Zero the slice in place, not the `Vec`: `Vec::zeroize`
+        // also clears, and a buffer whose length survives the wipe
+        // is one a caller (or a test) can actually verify as wiped
+        // (Nyx, PR #476 review). The full allocation, spare
+        // capacity included, is wiped again on drop — see `Drop`.
+        self.body.as_mut_slice().zeroize();
+    }
+}
+
+impl Drop for Incoming {
+    /// Wipe the body buffer on drop (REQ-CRY-006, #467).
+    ///
+    /// The explicit `wipe_body` calls in `dispatch` and `handle`
+    /// zero the buffer as soon as routing is done, but they only
+    /// run if control reaches them: a cancelled `authorize_response`
+    /// await (client disconnect during the CIMD fetch) or a panic
+    /// in routing would skip them and drop the buffer unwiped.
+    /// `Vec::zeroize` here zeroes the whole allocation, spare
+    /// capacity included, before it is freed, on every exit path.
+    fn drop(&mut self) {
+        self.body.zeroize();
+    }
 }
 
 /// The detail code of a refused `Origin`: always capped by the audit
@@ -1290,7 +1333,18 @@ impl OwnerUi {
         }
     }
 
-    fn dispatch(&self, req: Incoming) -> Response {
+    /// Route one request, then wipe its body buffer (REQ-CRY-006,
+    /// #467). The wipe is here, wrapped around the routing, so no
+    /// path out of `dispatch_routes` — refusal, error or success —
+    /// can skip it, and no handler has to remember it. Handlers
+    /// parse `req.body` during routing, before the wipe.
+    fn dispatch(&self, req: &mut Incoming) -> Response {
+        let response = self.dispatch_routes(req);
+        req.wipe_body();
+        response
+    }
+
+    fn dispatch_routes(&self, req: &Incoming) -> Response {
         let origin_refused = if self.public {
             // Public mode: a POST names the public origin, or it is on
             // the exemption list (#208).
@@ -1301,7 +1355,7 @@ impl OwnerUi {
             req.method == Method::POST && req.origin.as_deref().is_some_and(|o| o != self.origin)
         };
         if origin_refused {
-            self.fail(&req, "origin");
+            self.fail(req, "origin");
             let response = respond(StatusCode::FORBIDDEN, "origin", None);
             return if req.path.starts_with("/oauth/") {
                 oauth::frame_deny(response)
@@ -1346,10 +1400,10 @@ impl OwnerUi {
         if (req.path == oauth_token::TOKEN_PATH || req.path == oauth_token::REVOKE_PATH)
             && let Some(side) = &self.oauth_tokens
         {
-            return self.oauth_token_dispatch(&req, side);
+            return self.oauth_token_dispatch(req, side);
         }
         if self.oauth.is_some() && req.path.starts_with("/oauth/consent") {
-            return self.oauth_dispatch(&req);
+            return self.oauth_dispatch(req);
         }
         let allowed = match req.path.as_str() {
             "/" | "/enroll" | "/owner/session" | "/owner/approvals" | "/owner/grants"
@@ -1381,30 +1435,28 @@ impl OwnerUi {
             });
         }
         match req.path.as_str() {
-            "/" => self.page_home(&req),
+            "/" => self.page_home(req),
             "/enroll" => html(ENROLL_PAGE),
-            "/owner/session" => self.session_json(&req),
-            "/owner/login/options" => self.login_options(&req),
-            "/owner/login/finish" => self.login_finish(&req),
-            "/owner/register/options" => self.register_options(&req),
-            "/owner/register/finish" => self.register_finish(&req),
-            "/owner/logout" => self.logout(&req),
-            "/owner/approvals" => self.approvals_list(&req),
-            "/owner/approvals/approve" => self.approvals_decide(&req, Decision::Approve),
-            "/owner/approvals/deny" => self.approvals_decide(&req, Decision::Deny),
-            "/owner/grants" => self.grants_list(&req),
-            "/owner/grants/revoke" => self.grants_revoke(&req),
-            "/owner/audit" => self.audit_tail(&req),
-            "/owner/passkeys" => self.passkeys_list(&req),
-            "/owner/passkeys/remove" => self.passkeys_remove(&req),
-            "/owner/connections" => self.connections_list(&req),
-            "/owner/connections/disconnect" => {
-                self.connections_act(&req, ConnectAction::Disconnect)
-            }
-            "/owner/connections/unsuspend" => self.connections_act(&req, ConnectAction::Unsuspend),
-            "/owner/panic" => self.panic(&req),
-            "/owner/unlock/begin" => self.unlock_begin(&req),
-            "/owner/unlock" => self.unlock_finish(&req),
+            "/owner/session" => self.session_json(req),
+            "/owner/login/options" => self.login_options(req),
+            "/owner/login/finish" => self.login_finish(req),
+            "/owner/register/options" => self.register_options(req),
+            "/owner/register/finish" => self.register_finish(req),
+            "/owner/logout" => self.logout(req),
+            "/owner/approvals" => self.approvals_list(req),
+            "/owner/approvals/approve" => self.approvals_decide(req, Decision::Approve),
+            "/owner/approvals/deny" => self.approvals_decide(req, Decision::Deny),
+            "/owner/grants" => self.grants_list(req),
+            "/owner/grants/revoke" => self.grants_revoke(req),
+            "/owner/audit" => self.audit_tail(req),
+            "/owner/passkeys" => self.passkeys_list(req),
+            "/owner/passkeys/remove" => self.passkeys_remove(req),
+            "/owner/connections" => self.connections_list(req),
+            "/owner/connections/disconnect" => self.connections_act(req, ConnectAction::Disconnect),
+            "/owner/connections/unsuspend" => self.connections_act(req, ConnectAction::Unsuspend),
+            "/owner/panic" => self.panic(req),
+            "/owner/unlock/begin" => self.unlock_begin(req),
+            "/owner/unlock" => self.unlock_finish(req),
             _ => unreachable!("path was matched above"),
         }
     }
@@ -3304,6 +3356,89 @@ mod tests {
         assert_eq!(clean, json!({"op": "", "needle": ""}));
     }
 
+    /// REQ-CRY-006 (#467): the raw body buffer — the first copy, of
+    /// which the parsed tree in #416 was the second — holds no copy
+    /// of the value once `dispatch` is done with the request, on the
+    /// reject path and on paths that never reach the password check
+    /// alike. The reject verdict itself proves the handler parsed
+    /// the live buffer before the wipe.
+    #[test]
+    fn dispatch_wipes_the_body_buffer_on_every_path() {
+        let rec = Arc::new(Recorder::default());
+        let (ui, _dir) = public_ui(rec);
+        let cookie = ui.issue_session(&[]).split(';').next().unwrap().to_owned();
+
+        // The reject path: a password key behind the owner gate.
+        // The verdict is asserted explicitly, not just the status:
+        // `BAD_REQUEST` alone also fires on `bad_request` (an
+        // unparseable body), which would prove nothing about the
+        // handler parsing the live canary before the wipe (Nyx,
+        // PR #476 review).
+        let mut req = post(
+            "/owner/approvals/approve",
+            Some(&cookie),
+            PUBLIC,
+            r#"{"password":"CANARY-PASSWORD-467"}"#,
+        );
+        let expected_len = req.body.len();
+        let response = ui.dispatch(&mut req);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let out = futures_body(response);
+        assert!(
+            out.contains("password_rejected") && !out.contains("CANARY-PASSWORD-467"),
+            "{out}"
+        );
+        assert_eq!(
+            req.body.len(),
+            expected_len,
+            "wipe must preserve the buffer length, or the all-zero check is vacuous"
+        );
+        assert!(!req.body.is_empty());
+        assert!(
+            req.body.iter().all(|&b| b == 0),
+            "rejected body survived dispatch: {:?}",
+            String::from_utf8_lossy(&req.body)
+        );
+
+        // An early refusal that never reaches a handler: the wrong
+        // origin is refused inside `dispatch_routes` itself.
+        let mut req = post(
+            "/owner/approvals/approve",
+            Some(&cookie),
+            "https://sibling.example.com",
+            r#"{"note":"CANARY-EARLY-467"}"#,
+        );
+        let expected_len = req.body.len();
+        let response = ui.dispatch(&mut req);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(req.body.len(), expected_len);
+        assert!(!req.body.is_empty());
+        assert!(
+            req.body.iter().all(|&b| b == 0),
+            "refused body survived dispatch: {:?}",
+            String::from_utf8_lossy(&req.body)
+        );
+
+        // The success path: routing completes, and the buffer is
+        // still wiped.
+        let mut req = post(
+            "/owner/logout",
+            Some(&cookie),
+            PUBLIC,
+            r#"{"note":"CANARY-ACCEPT-467"}"#,
+        );
+        let expected_len = req.body.len();
+        let response = ui.dispatch(&mut req);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(req.body.len(), expected_len);
+        assert!(!req.body.is_empty());
+        assert!(
+            req.body.iter().all(|&b| b == 0),
+            "accepted body survived dispatch: {:?}",
+            String::from_utf8_lossy(&req.body)
+        );
+    }
+
     #[test]
     fn a_nameless_cookie_part_does_not_hide_the_rest() {
         assert_eq!(
@@ -3376,7 +3511,7 @@ mod tests {
             .unwrap()
         };
         let call = |ui: &OwnerUi, method: Method, origin: Option<&str>| {
-            ui.dispatch(Incoming {
+            ui.dispatch(&mut Incoming {
                 method,
                 path: AUTHORIZATION_SERVER_PATH.into(),
                 cookie: None,
@@ -3626,7 +3761,7 @@ mod tests {
         origin: Option<&str>,
         throttle_key: Option<std::net::IpAddr>,
     ) -> Response {
-        ui.dispatch(Incoming {
+        ui.dispatch(&mut Incoming {
             method: Method::POST,
             path: path.into(),
             cookie: None,
@@ -4237,7 +4372,7 @@ mod tests {
         );
         assert_eq!(err(r), "invalid_request");
         // Wrong method on a wired endpoint.
-        let r = fx.ui.dispatch(Incoming {
+        let r = fx.ui.dispatch(&mut Incoming {
             method: Method::GET,
             path: oauth_token::TOKEN_PATH.into(),
             cookie: None,
@@ -4774,7 +4909,7 @@ mod tests {
         let dropped = ui.issue_session(&[]);
         let kept_header = kept.split(';').next().unwrap().to_owned();
         let dropped_header = dropped.split(';').next().unwrap().to_owned();
-        let response = ui.dispatch(Incoming {
+        let response = ui.dispatch(&mut Incoming {
             method: Method::POST,
             path: "/owner/logout".into(),
             cookie: Some(dropped_header.clone()),
@@ -4802,7 +4937,7 @@ mod tests {
             ui.session_alive(Some(&kept_header)),
             "logout revoked a different session"
         );
-        let replay = ui.dispatch(Incoming {
+        let replay = ui.dispatch(&mut Incoming {
             method: Method::GET,
             path: "/owner/session".into(),
             cookie: Some(dropped_header),
@@ -5085,7 +5220,7 @@ mod tests {
             content_type: Option<&str>,
             body: &str,
         ) -> (StatusCode, String) {
-            let response = self.ui.dispatch(Incoming {
+            let response = self.ui.dispatch(&mut Incoming {
                 method,
                 path: path.into(),
                 cookie: cookie.then(|| self.cookie.clone()),
@@ -5906,7 +6041,7 @@ mod tests {
             .next()
             .unwrap()
             .to_owned();
-        let response = rig.ui.dispatch(Incoming {
+        let response = rig.ui.dispatch(&mut Incoming {
             method: Method::POST,
             path: "/owner/unlock".into(),
             cookie: Some(other),
@@ -6117,7 +6252,7 @@ mod tests {
     }
 
     fn post_ui(ui: &OwnerUi, path: &str, body: &[u8]) -> (StatusCode, String) {
-        let response = ui.dispatch(Incoming {
+        let response = ui.dispatch(&mut Incoming {
             method: Method::POST,
             path: path.into(),
             cookie: None,
@@ -6409,11 +6544,11 @@ mod tests {
         let rec = Arc::new(Recorder::default());
         let (ui, _dir) = public_ui(rec.clone());
         for _ in 0..40 {
-            let r = ui.dispatch(post("/owner/login/finish", None, PUBLIC, "{}"));
+            let r = ui.dispatch(&mut post("/owner/login/finish", None, PUBLIC, "{}"));
             assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         }
         let cookie = ui.issue_session(&[]).split(';').next().unwrap().to_owned();
-        let r = ui.dispatch(post(
+        let r = ui.dispatch(&mut post(
             "/owner/approvals/approve",
             Some(&cookie),
             PUBLIC,
@@ -6431,7 +6566,7 @@ mod tests {
         let (ui, _dir) = public_ui(rec.clone());
         let cookie = ui.issue_session(&[]).split(';').next().unwrap().to_owned();
         for _ in 0..40 {
-            let r = ui.dispatch(post(
+            let r = ui.dispatch(&mut post(
                 "/owner/approvals/approve",
                 Some(&cookie),
                 "https://sibling.example.com",
@@ -6449,20 +6584,23 @@ mod tests {
         let rec = Arc::new(Recorder::default());
         let (ui, _dir) = public_ui(rec.clone());
         for _ in 0..20 {
-            ui.dispatch(post("/owner/login/finish", None, PUBLIC, "{}"));
+            ui.dispatch(&mut post("/owner/login/finish", None, PUBLIC, "{}"));
         }
         let ip: IpAddr = "198.51.100.1".parse().unwrap();
         for _ in 0..10 {
             let mut req = post("/owner/login/finish", None, PUBLIC, "{}");
             req.client_ip = Some(ip);
             req.throttle_key = Some(ip);
-            assert_eq!(ui.dispatch(req).status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(ui.dispatch(&mut req).status(), StatusCode::UNAUTHORIZED);
         }
         // The budget is spent, yet the tenth failure tripped the throttle.
         let mut req = post("/owner/login/finish", None, PUBLIC, "{}");
         req.client_ip = Some(ip);
         req.throttle_key = Some(ip);
-        assert_eq!(ui.dispatch(req).status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            ui.dispatch(&mut req).status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
         // The ten failures were counted, not itemized; the trip has its own
         // allowance and is the 21st entry.
         let got = rec.itemized.lock().unwrap().clone();
@@ -6476,7 +6614,7 @@ mod tests {
         let rec = Arc::new(Recorder::default());
         let (ui, _dir) = public_ui(rec.clone());
         for _ in 0..25 {
-            ui.dispatch(post("/owner/login/finish", None, PUBLIC, "{}"));
+            ui.dispatch(&mut post("/owner/login/finish", None, PUBLIC, "{}"));
         }
         let t0 = Instant::now();
         ui.flush_audit(t0);
@@ -6526,7 +6664,7 @@ mod tests {
         let rec = Arc::new(Recorder::default());
         let (ui, _dir) = public_ui(rec.clone());
         for _ in 0..20 {
-            let r = ui.dispatch(post(
+            let r = ui.dispatch(&mut post(
                 "/owner/login/finish",
                 None,
                 "https://sibling.example.com",
@@ -6539,7 +6677,7 @@ mod tests {
             let mut req = post("/owner/login/finish", None, PUBLIC, "{}");
             req.client_ip = Some(ip);
             req.throttle_key = Some(ip);
-            ui.dispatch(req);
+            ui.dispatch(&mut req);
         }
         let got = rec.itemized.lock().unwrap().clone();
         assert!(got.iter().any(|(d, _)| *d == "throttled"), "{got:?}");

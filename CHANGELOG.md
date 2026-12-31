@@ -39,7 +39,7 @@ panic safety (#467, #476, REQ-CRY-006).
 Workspace crates stay unpublished at 0.0.0. The version is the git
 tag.
 
-## v0.8.0 — 2026-12-18
+## v0.8.0 — 2026-12-24
 
 Operator provisioning for a service-hosted Vaultwarden (M5).
 

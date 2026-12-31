@@ -57,7 +57,7 @@ together in v0.4.0.
 | v0.5.0 | 2026-11-26 | Teach mode: login methods, the player and the per-site registry (M2). Test pages only until [#393](https://github.com/CycleFive/kharon/issues/393) lands. |
 | v0.6.0 | 2026-11-30 | Guided first run: `kharon setup`, the one-shot agent-host bundle and `kharon doctor` (M3). |
 | v0.7.0 | 2026-12-04 | Teach mode cleared for real sites: stale-method rules and the first real-site run (M4). Resumable connector sessions (wire v2) and recoverable fills. |
-| v0.8.0 | 2026-12-18 | Operator provisioning for a service-hosted Vaultwarden through the Admin API (M5). The guided flow stays for the owner's own vault. Value-free fill and grant logs; connector attach lines name the wire version. |
+| v0.8.0 | 2026-12-24 | Operator provisioning for a service-hosted Vaultwarden through the Admin API (M5). The guided flow stays for the owner's own vault. Value-free fill and grant logs; connector attach lines name the wire version. |
 | v0.8.1 | 2026-12-26 | Provisioning follow-up hardening, including `delete-tenant` recovery when a failed provision or unregistered invite has no org (M6). The owner UI wipes the request body buffer at dispatch (M7). |
 
 The release notes on GitHub are the full record.
